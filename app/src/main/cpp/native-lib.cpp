@@ -104,6 +104,8 @@ public:
                   ->setSharingMode(oboe::SharingMode::Shared)
                   ->setFormat(oboe::AudioFormat::Float)
                   ->setChannelCount(oboe::ChannelCount::Stereo)
+                  ->setUsage(oboe::Usage::Media)
+                  ->setContentType(oboe::ContentType::Music)
                   ->setDataCallback(this);
 
         if (outBuilder.openStream(mOutputStream) != oboe::Result::OK) return false;
@@ -168,11 +170,12 @@ public:
         }
     }
 
+    // Modes: 0=50ms, 1=200ms, 2=800ms, 3=3200ms, 4=ANALOG, 5=TAPE, 6=MOD, 7=WARM(Multi-Tap)
     void setDelayParams(float delayMs, float feedback, float mix, int mode, bool pingPong, bool hold, bool bypass) {
-        mDelayMs.store(std::clamp(delayMs, 30.0f, 3200.0f));
+        mDelayMs.store(std::clamp(delayMs, 10.0f, 3200.0f));
         mFeedback.store(std::clamp(feedback, 0.0f, 0.90f));
         mMix.store(std::clamp(mix, 0.0f, 1.0f));
-        mDelayMode.store(mode);
+        mDelayMode.store(std::clamp(mode, 0, 7));
         mPingPong.store(pingPong);
         mHold.store(hold);
         mBypass.store(bypass);
@@ -256,15 +259,29 @@ public:
 
         float revFb = 0.5f + revSize * 0.42f;
         float revDamp = 0.35f;
-        if (revType == 1) { revFb *= 0.78f; revDamp = 0.45f; }      // Room
-        else if (revType == 2) { revFb *= 0.92f; revDamp = 0.30f; } // Hall
-        else if (revType == 3) { revFb *= 0.88f; revDamp = 0.12f; } // Plate
-        else if (revType == 4) { revFb = std::min(0.96f, revFb * 1.05f); revDamp = 0.25f; } // Masjid/Cathedral
+        if (revType == 1) { revFb *= 0.78f; revDamp = 0.45f; }
+        else if (revType == 2) { revFb *= 0.92f; revDamp = 0.30f; }
+        else if (revType == 3) { revFb *= 0.88f; revDamp = 0.12f; }
+        else if (revType == 4) { revFb = std::min(0.96f, revFb * 1.05f); revDamp = 0.25f; }
 
-        float lpCoeff = (dMode == 3) ? 0.32f : 0.65f; // Analog mode = warmer echo
-        bool modulate = (dMode == 4);
+        // Mode-specific tone & character
+        float lpCoeff = 0.72f;   // Digital clean (50/200/800/3200ms)
+        float satDrive = 1.0f;
+        float modRate = 0.0f;
+        float modDepthMs = 0.0f;
+        bool multiTap = false;
+
+        if (dMode == 4) { // ANALOG (BOSS DM-2 / DD-8 warm BBD)
+            lpCoeff = 0.26f; satDrive = 1.25f;
+        } else if (dMode == 5) { // TAPE (Vintage Space Echo flutter + warmth)
+            lpCoeff = 0.38f; satDrive = 1.35f; modRate = 2.8f; modDepthMs = 1.4f;
+        } else if (dMode == 6) { // MODULATE (Lush chorus vocal echo)
+            lpCoeff = 0.62f; modRate = 1.3f; modDepthMs = 3.0f;
+        } else if (dMode == 7) { // WARM (Stage Dual-Tap Mehfil fullness)
+            lpCoeff = 0.45f; satDrive = 1.15f; multiTap = true;
+        }
+
         float baseDelaySamples = (delayMs * 0.001f) * (float)mSampleRate;
-
         float localInPeak = 0.0f;
         float localOutPeak = 0.0f;
         bool rec = mIsRecording.load();
@@ -273,11 +290,9 @@ public:
         for (int32_t i = 0; i < numFrames; ++i) {
             float raw = (i < framesRead) ? mInputBuf[i] * inGain : 0.0f;
 
-            // High-pass filter (removes rumble/wind noise)
             float hp = 0.988f * (mHpPrevOut + raw - mHpPrevIn);
             mHpPrevIn = raw; mHpPrevOut = hp;
 
-            // Smooth Noise Gate (0% background hiss when silent)
             float absIn = std::fabs(hp);
             if (absIn > localInPeak) localInPeak = absIn;
             if (gateThresh > 0.0005f) {
@@ -287,21 +302,18 @@ public:
                 hp *= mGateEnv;
             }
 
-            // 3-Band Studio EQ
             float eqd = mEqHigh.process(mEqMid.process(mEqLow.process(hp)));
-
             float outL = eqd, outR = eqd;
 
             if (!bypass) {
-                // Modulate LFO
                 float modOffset = 0.0f;
-                if (modulate) {
-                    mLfoPhase += 2.0f * 3.14159265f * 1.4f / (float)mSampleRate;
+                if (modRate > 0.0f) {
+                    mLfoPhase += 2.0f * 3.14159265f * modRate / (float)mSampleRate;
                     if (mLfoPhase > 6.2831853f) mLfoPhase -= 6.2831853f;
-                    modOffset = std::sin(mLfoPhase) * (0.0025f * (float)mSampleRate);
+                    modOffset = std::sin(mLfoPhase) * (modDepthMs * 0.001f * (float)mSampleRate);
                 }
 
-                float readPos = (float)mWriteIdx - (baseDelaySamples + modOffset);
+                float readPos = (float)mWriteIdx - std::max(10.0f, baseDelaySamples + modOffset);
                 while (readPos < 0.0f) readPos += (float)bufSize;
                 int32_t idx0 = (int32_t)readPos % bufSize;
                 int32_t idx1 = (idx0 + 1) % bufSize;
@@ -310,6 +322,14 @@ public:
                 float delL = mDelayL[idx0] * (1.0f - frac) + mDelayL[idx1] * frac;
                 float delR = mDelayR[idx0] * (1.0f - frac) + mDelayR[idx1] * frac;
 
+                if (multiTap) {
+                    float tap2Pos = (float)mWriteIdx - std::max(10.0f, baseDelaySamples * 0.5f);
+                    while (tap2Pos < 0.0f) tap2Pos += (float)bufSize;
+                    int32_t t0 = (int32_t)tap2Pos % bufSize;
+                    delL = delL * 0.78f + mDelayR[t0] * 0.35f;
+                    delR = delR * 0.78f + mDelayL[t0] * 0.35f;
+                }
+
                 mLpL += lpCoeff * (delL - mLpL);
                 mLpR += lpCoeff * (delR - mLpR);
 
@@ -317,10 +337,10 @@ public:
                     mDelayL[mWriteIdx] = delL;
                     mDelayR[mWriteIdx] = delR;
                 } else if (pingPong) {
-                    mDelayL[mWriteIdx] = std::tanh(eqd + mLpR * fb);
-                    mDelayR[mWriteIdx] = std::tanh(mLpL * fb);
+                    mDelayL[mWriteIdx] = std::tanh((eqd + mLpR * fb) * satDrive);
+                    mDelayR[mWriteIdx] = std::tanh((mLpL * fb) * satDrive);
                 } else {
-                    float fbSig = std::tanh(eqd + mLpL * fb);
+                    float fbSig = std::tanh((eqd + mLpL * fb) * satDrive);
                     mDelayL[mWriteIdx] = fbSig;
                     mDelayR[mWriteIdx] = fbSig;
                 }
@@ -329,7 +349,6 @@ public:
                 float wetL = mLpL * dMix;
                 float wetR = mLpR * dMix;
 
-                // Multi-Mode Reverb
                 float revOut = 0.0f;
                 if (revType > 0 && revMix > 0.01f) {
                     float revIn = eqd + (wetL + wetR) * 0.25f;
@@ -347,7 +366,6 @@ public:
                 }
             }
 
-            // Soft Limiter for big PA sound systems (loud & never clips)
             outL = std::tanh(outL * outGain) * 0.94f;
             outR = std::tanh(outR * outGain) * 0.94f;
 
@@ -406,7 +424,6 @@ private:
             }
         }
 
-        // Write proper WAV header
         uint32_t sr = (uint32_t)mSampleRate;
         uint16_t ch = 2, bps = 16;
         uint32_t byteRate = sr * ch * (bps / 8);
@@ -441,7 +458,7 @@ private:
     float mHpPrevIn = 0.0f, mHpPrevOut = 0.0f, mLpL = 0.0f, mLpR = 0.0f, mGateEnv = 0.0f, mLfoPhase = 0.0f;
 
     std::atomic<float> mDelayMs{380.0f}, mFeedback{0.48f}, mMix{0.55f};
-    std::atomic<int> mDelayMode{1}, mRevType{2};
+    std::atomic<int> mDelayMode{2}, mRevType{2};
     std::atomic<bool> mPingPong{true}, mHold{false}, mBypass{false}, mWetOnly{false}, mEqDirty{false};
     std::atomic<float> mRevSize{0.55f}, mRevMix{0.25f};
     std::atomic<float> mLowDb{0.0f}, mMidDb{1.5f}, mHighDb{2.0f};
@@ -479,23 +496,4 @@ JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setEqParams(
     gEngine.setEqParams(lowDb, midDb, highDb);
 }
 JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setIoParams(
-        JNIEnv *, jobject, jfloat inGain, jfloat outGain, jfloat noiseGate, jboolean wetOnly) {
-    gEngine.setIoParams(inGain, outGain, noiseGate, wetOnly == JNI_TRUE);
-}
-JNIEXPORT jfloatArray JNICALL Java_com_qadri_ddm_MainActivity_getLevels(JNIEnv *env, jobject) {
-    jfloatArray arr = env->NewFloatArray(2);
-    float vals[2] = { gEngine.getInPeak(), gEngine.getOutPeak() };
-    env->SetFloatArrayRegion(arr, 0, 2, vals);
-    return arr;
-}
-JNIEXPORT jboolean JNICALL Java_com_qadri_ddm_MainActivity_startRecording(JNIEnv *env, jobject, jstring jpath) {
-    const char *cpath = env->GetStringUTFChars(jpath, nullptr);
-    std::string path(cpath ? cpath : "");
-    env->ReleaseStringUTFChars(jpath, cpath);
-    return gEngine.startRecording(path) ? JNI_TRUE : JNI_FALSE;
-}
-JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_stopRecording(JNIEnv *, jobject) {
-    gEngine.stopRecording();
-}
-
-}
+        JNIEnv *, jobject, jfloat inGain, jfloat outGain, jfloat noiseGate, jboolean 
