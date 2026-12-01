@@ -14,7 +14,7 @@ public:
         oboe::AudioStreamBuilder outBuilder;
         outBuilder.setDirection(oboe::Direction::Output)
                   ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-                  ->setSharingMode(oboe::SharingMode::Exclusive)
+                  ->setSharingMode(oboe::SharingMode::Shared)
                   ->setFormat(oboe::AudioFormat::Float)
                   ->setChannelCount(oboe::ChannelCount::Mono)
                   ->setDataCallback(this);
@@ -24,30 +24,37 @@ public:
         }
 
         mSampleRate = mOutputStream->getSampleRate();
+        if (mSampleRate <= 0) mSampleRate = 48000;
+
         mDelayBuffer.assign(mSampleRate * 2, 0.0f);
+        mInputBuf.assign(8192, 0.0f);
         mWriteIndex = 0;
         mHpPrevIn = 0.0f;
         mHpPrevOut = 0.0f;
         mLpState = 0.0f;
-        mInputBuf.assign(2048, 0.0f);
 
         oboe::AudioStreamBuilder inBuilder;
         inBuilder.setDirection(oboe::Direction::Input)
                  ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-                 ->setSharingMode(oboe::SharingMode::Exclusive)
+                 ->setSharingMode(oboe::SharingMode::Shared)
                  ->setFormat(oboe::AudioFormat::Float)
                  ->setChannelCount(oboe::ChannelCount::Mono)
                  ->setSampleRate(mSampleRate)
-                 ->setInputPreset(oboe::InputPreset::VoicePerformance);
+                 ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
+                 ->setInputPreset(oboe::InputPreset::Generic);
 
         if (inBuilder.openStream(mInputStream) != oboe::Result::OK) {
             mOutputStream->close();
+            mOutputStream.reset();
             return false;
         }
 
         mDrainCount = 0;
-        mInputStream->requestStart();
-        mOutputStream->requestStart();
+        if (mInputStream->requestStart() != oboe::Result::OK ||
+            mOutputStream->requestStart() != oboe::Result::OK) {
+            stop();
+            return false;
+        }
         return true;
     }
 
@@ -78,27 +85,25 @@ public:
             int32_t numFrames) override {
 
         auto *out = static_cast<float *>(audioData);
-        if (!mInputStream) {
+        int32_t bufSize = static_cast<int32_t>(mDelayBuffer.size());
+        if (!mInputStream || bufSize <= 0) {
             std::fill(out, out + numFrames, 0.0f);
             return oboe::DataCallbackResult::Continue;
         }
 
-        if ((int32_t)mInputBuf.size() < numFrames) {
-            mInputBuf.resize(numFrames, 0.0f);
-        }
+        int32_t framesToRead = std::min(numFrames, static_cast<int32_t>(mInputBuf.size()));
 
         if (mDrainCount < 3) {
-            mInputStream->read(mInputBuf.data(), numFrames, 0);
+            mInputStream->read(mInputBuf.data(), framesToRead, 0);
             std::fill(out, out + numFrames, 0.0f);
             mDrainCount++;
             return oboe::DataCallbackResult::Continue;
         }
 
-        auto result = mInputStream->read(mInputBuf.data(), numFrames, 0);
+        auto result = mInputStream->read(mInputBuf.data(), framesToRead, 0);
         int32_t framesRead = (result == oboe::Result::OK) ? result.value() : 0;
 
-        float delaySamples = (mDelayMs.load() * 0.001f) * (float)mSampleRate;
-        int32_t bufSize = (int32_t)mDelayBuffer.size();
+        float delaySamples = (mDelayMs.load() * 0.001f) * static_cast<float>(mSampleRate);
         float fb = mFeedback.load();
         float mix = mMix.load();
         float gain = mMasterGain.load();
@@ -112,11 +117,11 @@ public:
             mHpPrevOut = hp;
             dry = hp;
 
-            float readPos = (float)mWriteIndex - delaySamples;
-            if (readPos < 0.0f) readPos += (float)bufSize;
-            int32_t idx0 = (int32_t)readPos;
+            float readPos = static_cast<float>(mWriteIndex) - delaySamples;
+            while (readPos < 0.0f) readPos += static_cast<float>(bufSize);
+            int32_t idx0 = static_cast<int32_t>(readPos) % bufSize;
             int32_t idx1 = (idx0 + 1) % bufSize;
-            float frac = readPos - (float)idx0;
+            float frac = readPos - std::floor(readPos);
             float delayed = mDelayBuffer[idx0] * (1.0f - frac) + mDelayBuffer[idx1] * frac;
 
             mLpState = mLpState + 0.55f * (delayed - mLpState);
