@@ -29,6 +29,20 @@ struct BiquadFilter {
         z1 = z2 = 0.0f;
     }
 
+    void setLowPass(float sampleRate, float freq, float q) {
+        float omega = 2.0f * kPi * freq / sampleRate;
+        float sn = std::sin(omega);
+        float cs = std::cos(omega);
+        float alpha = sn / (2.0f * q);
+
+        float a0 = 1.0f + alpha;
+        b0 = ((1.0f - cs) * 0.5f) / a0;
+        b1 = (1.0f - cs) / a0;
+        b2 = ((1.0f - cs) * 0.5f) / a0;
+        a1 = (-2.0f * cs) / a0;
+        a2 = (1.0f - alpha) / a0;
+    }
+
     void setPeakingEQ(float sampleRate, float freq, float q, float gainDb) {
         float A = std::pow(10.0f, gainDb / 40.0f);
         float omega = 2.0f * kPi * freq / sampleRate;
@@ -86,8 +100,8 @@ struct BiquadFilter {
 struct CombFilter {
     std::vector<float> buf;
     size_t idx = 0;
-    float feedback = 0.75f;
-    float damp = 0.25f;
+    float feedback = 0.72f;
+    float damp = 0.38f;
     float filterStore = 0.0f;
 
     void init(size_t size) {
@@ -142,39 +156,39 @@ public:
             allpassL[i].init(static_cast<size_t>(apLens[i] * scale));
             allpassR[i].init(static_cast<size_t>((apLens[i] + 17) * scale));
         }
-        updateParams(2, 0.55f, 0.25f);
+        updateParams(2, 0.55f, 0.20f);
     }
 
     void updateParams(int type, float size, float mix) {
         revType = type;
         size = std::clamp(size, 0.05f, 0.98f);
-        mix = std::clamp(mix, 0.0f, 0.95f);
+        mix = std::clamp(mix, 0.0f, 0.90f);
         revMix = mix;
 
-        float fbBase = 0.65f + size * 0.28f;
-        float dampBase = 0.35f - size * 0.20f;
+        float fbBase = 0.64f + size * 0.24f;
+        float dampBase = 0.44f - size * 0.14f;
         float apFb = 0.50f;
 
         switch (type) {
             case 1:
-                fbBase = 0.55f + size * 0.22f;
-                dampBase = 0.45f;
+                fbBase = 0.54f + size * 0.18f;
+                dampBase = 0.52f;
                 apFb = 0.45f;
                 break;
             case 2:
-                fbBase = 0.72f + size * 0.20f;
-                dampBase = 0.25f;
-                apFb = 0.55f;
+                fbBase = 0.68f + size * 0.18f;
+                dampBase = 0.38f;
+                apFb = 0.54f;
                 break;
             case 3:
-                fbBase = 0.68f + size * 0.22f;
-                dampBase = 0.15f;
-                apFb = 0.62f;
+                fbBase = 0.66f + size * 0.18f;
+                dampBase = 0.30f;
+                apFb = 0.58f;
                 break;
             case 4:
-                fbBase = 0.80f + size * 0.15f;
-                dampBase = 0.12f;
-                apFb = 0.65f;
+                fbBase = 0.74f + size * 0.14f;
+                dampBase = 0.26f;
+                apFb = 0.60f;
                 break;
             default:
                 revMix = 0.0f;
@@ -182,10 +196,10 @@ public:
         }
 
         for (int i = 0; i < 6; ++i) {
-            combsL[i].feedback = std::clamp(fbBase, 0.1f, 0.97f);
-            combsR[i].feedback = std::clamp(fbBase, 0.1f, 0.97f);
-            combsL[i].damp = std::clamp(dampBase, 0.02f, 0.85f);
-            combsR[i].damp = std::clamp(dampBase, 0.02f, 0.85f);
+            combsL[i].feedback = std::clamp(fbBase, 0.1f, 0.94f);
+            combsR[i].feedback = std::clamp(fbBase, 0.1f, 0.94f);
+            combsL[i].damp = std::clamp(dampBase, 0.15f, 0.85f);
+            combsR[i].damp = std::clamp(dampBase, 0.15f, 0.85f);
         }
         for (int i = 0; i < 3; ++i) {
             allpassL[i].feedback = apFb;
@@ -200,7 +214,7 @@ public:
             return;
         }
 
-        float monoIn = (inL + inR) * 0.5f * 0.03f;
+        float monoIn = (inL + inR) * 0.5f * 0.022f;
         float sumL = 0.0f;
         float sumR = 0.0f;
 
@@ -213,17 +227,17 @@ public:
             sumR = allpassR[i].process(sumR);
         }
 
-        float wetL = sumL * 0.52f;
-        float wetR = sumR * 0.52f;
+        float wetL = sumL * 0.44f;
+        float wetR = sumR * 0.44f;
 
-        outL = inL * (1.0f - revMix * 0.30f) + wetL * revMix * 2.2f;
-        outR = inR * (1.0f - revMix * 0.30f) + wetR * revMix * 2.2f;
+        outL = inL * (1.0f - revMix * 0.15f) + wetL * revMix * 1.75f;
+        outR = inR * (1.0f - revMix * 0.15f) + wetR * revMix * 1.75f;
     }
 
 private:
     int sr = kSampleRate;
     int revType = 2;
-    float revMix = 0.25f;
+    float revMix = 0.20f;
     CombFilter combsL[6];
     CombFilter combsR[6];
     AllpassFilter allpassL[3];
@@ -425,6 +439,15 @@ private:
         return buf[idx0] * (1.0f - frac) + buf[idx1] * frac;
     }
 
+    inline float softLimitSpeaker(float x) const {
+        constexpr float thresh = 0.68f;
+        float ax = std::fabs(x);
+        if (ax <= thresh) return x;
+        float sign = (x >= 0.0f) ? 1.0f : -1.0f;
+        float over = ax - thresh;
+        return sign * (thresh + (1.0f - thresh) * std::tanh(over / (1.0f - thresh)));
+    }
+
     void updateFilters() {
         updateFiltersWithRate(kSampleRate);
     }
@@ -432,9 +455,12 @@ private:
     void updateFiltersWithRate(int sampleRate) {
         float srF = static_cast<float>(sampleRate);
         float b = std::clamp(vocalBoost.load(), 0.0f, 1.0f);
-        eqLowL.setLowShelf(srF, 180.0f, eqLowDb.load() + b * 2.5f);
-        eqMidL.setPeakingEQ(srF, 1100.0f, 1.0f, eqMidDb.load() + b * 1.8f);
-        eqHighL.setHighShelf(srF, 4200.0f, eqHighDb.load() + b * 1.2f);
+        // Clean hiss cut above 7.8 kHz without dulling vocal clarity
+        hissCutIn.setLowPass(srF, 7800.0f, 0.707f);
+        // Full, rich & original vocal body
+        eqLowL.setLowShelf(srF, 165.0f, eqLowDb.load() + b * 3.2f);
+        eqMidL.setPeakingEQ(srF, 950.0f, 0.90f, eqMidDb.load() + b * 1.8f);
+        eqHighL.setHighShelf(srF, 3500.0f, eqHighDb.load() - 1.5f + b * 0.6f);
     }
 
     void cleanupStreams() {
@@ -527,9 +553,12 @@ private:
     float modPhase = 0.0f;
     float tapeLpL = 0.0f;
     float tapeLpR = 0.0f;
-    float gateEnv = 0.0f;
+    float hissLpL = 0.0f;
+    float hissLpR = 0.0f;
     float fastEnv = 0.0f;
+    float stereoSpreadZ = 0.0f;
 
+    BiquadFilter hissCutIn;
     BiquadFilter eqLowL;
     BiquadFilter eqMidL;
     BiquadFilter eqHighL;
@@ -550,16 +579,16 @@ private:
 
     std::atomic<int> revType{2};
     std::atomic<float> revSize{0.55f};
-    std::atomic<float> revMix{0.25f};
+    std::atomic<float> revMix{0.20f};
 
-    std::atomic<float> eqLowDb{1.5f};
-    std::atomic<float> eqMidDb{1.0f};
-    std::atomic<float> eqHighDb{0.5f};
+    std::atomic<float> eqLowDb{2.2f};
+    std::atomic<float> eqMidDb{1.2f};
+    std::atomic<float> eqHighDb{0.0f};
 
-    std::atomic<float> inGain{1.15f};
-    std::atomic<float> outGain{1.35f};
+    std::atomic<float> inGain{0.92f};
+    std::atomic<float> outGain{1.08f};
     std::atomic<float> noiseGate{0.0f};
-    std::atomic<float> vocalBoost{0.50f};
+    std::atomic<float> vocalBoost{0.55f};
 
     std::atomic<float> inPeak{0.0f};
     std::atomic<float> outPeak{0.0f};
@@ -581,10 +610,16 @@ bool DigitalDelayEngine::start() {
     writeIdx = 0;
     modPhase = 0.0f;
     tapeLpL = tapeLpR = 0.0f;
-    gateEnv = 0.0f;
+    hissLpL = hissLpR = 0.0f;
     fastEnv = 0.0f;
+    stereoSpreadZ = 0.0f;
     inPeak.store(0.0f);
     outPeak.store(0.0f);
+
+    hissCutIn.reset();
+    eqLowL.reset();
+    eqMidL.reset();
+    eqHighL.reset();
 
     reverb.init(kSampleRate);
     updateFilters();
@@ -642,7 +677,7 @@ void DigitalDelayEngine::stop() {
 
 void DigitalDelayEngine::setDelayParams(float ms, float fb, float mix, int mode, bool pp, bool hold, bool bypass) {
     delayMs.store(std::clamp(ms, 10.0f, 3200.0f));
-    feedback.store(std::clamp(fb, 0.0f, 0.94f));
+    feedback.store(std::clamp(fb, 0.0f, 0.92f));
     echoMix.store(std::clamp(mix, 0.0f, 1.0f));
     delayMode.store(std::clamp(mode, 0, 7));
     pingPong.store(pp);
@@ -723,7 +758,7 @@ oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *aud
 
     float maxPeakIn = 0.0f;
     float maxPeakOut = 0.0f;
-    float liftScale = 1.0f + boost * 0.35f;
+    float liftScale = 0.85f + boost * 0.22f;
 
     int32_t inCh = audioStream->getChannelCount();
     if (inCh <= 0) inCh = 1;
@@ -733,20 +768,29 @@ oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *aud
         float absRaw = std::fabs(raw);
         if (absRaw > maxPeakIn) maxPeakIn = absRaw;
 
-        float attackCoeff = 0.15f + boost * 0.15f;
-        float releaseCoeff = 0.04f;
+        // Remove high-frequency iRig/cable hiss cleanly right at input
+        float cleanIn = hissCutIn.process(raw);
+
+        float attackCoeff = 0.12f + boost * 0.10f;
+        float releaseCoeff = 0.05f;
         float coeff = (absRaw > fastEnv) ? attackCoeff : releaseCoeff;
         fastEnv += (absRaw - fastEnv) * coeff;
 
-        float bodyFactor = 1.0f + (boost * 0.20f) * std::clamp(fastEnv * 2.0f, 0.0f, 1.0f);
-        float clean = raw * bodyFactor;
+        float bodyFactor = 1.0f + (boost * 0.16f) * std::clamp(fastEnv * 2.0f, 0.0f, 1.0f);
+        float shapedMono = cleanIn * bodyFactor;
 
-        clean = eqLowL.process(clean);
-        clean = eqMidL.process(clean);
-        clean = eqHighL.process(clean);
+        shapedMono = eqLowL.process(shapedMono);
+        shapedMono = eqMidL.process(shapedMono);
+        shapedMono = eqHighL.process(shapedMono);
 
-        float liveL = isWetOnly ? 0.0f : clean;
-        float liveR = isWetOnly ? 0.0f : clean;
+        // Detailed stereo output spread
+        float diffSample = shapedMono - stereoSpreadZ;
+        stereoSpreadZ += 0.20f * diffSample;
+        float detailL = shapedMono + diffSample * 0.20f;
+        float detailR = shapedMono - diffSample * 0.20f;
+
+        float liveL = isWetOnly ? 0.0f : detailL;
+        float liveR = isWetOnly ? 0.0f : detailR;
 
         float echoOutL = 0.0f;
         float echoOutR = 0.0f;
@@ -765,53 +809,52 @@ oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *aud
 
             float modOffset = 0.0f;
             if (mode == 5) {
-                modPhase += 2.0f * kPi * 1.4f / static_cast<float>(sr);
+                modPhase += 2.0f * kPi * 1.2f / static_cast<float>(sr);
                 if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
-                modOffset = std::sin(modPhase) * 1.8f;
+                modOffset = std::sin(modPhase) * 1.4f;
             } else if (mode == 6) {
-                modPhase += 2.0f * kPi * 2.6f / static_cast<float>(sr);
+                modPhase += 2.0f * kPi * 2.2f / static_cast<float>(sr);
                 if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
-                modOffset = std::sin(modPhase) * 4.5f;
+                modOffset = std::sin(modPhase) * 3.0f;
             }
 
             float delaySamplesF = ((effectiveMs + modOffset) * 0.001f) * static_cast<float>(sr);
             delaySamplesF = std::clamp(delaySamplesF, 16.0f, static_cast<float>(bufLen - 4));
 
             float echoL = readInterpolated(bufL, delaySamplesF);
-            float echoR = readInterpolated(bufR, pp ? delaySamplesF * 1.035f : delaySamplesF);
+            float echoR = readInterpolated(bufR, pp ? delaySamplesF * 1.03f : delaySamplesF);
 
             if (mode == 4 || mode == 7) {
-                echoL = std::tanh(echoL * 1.25f);
-                echoR = std::tanh(echoR * 1.25f);
+                echoL = softLimitSpeaker(echoL * 1.12f);
+                echoR = softLimitSpeaker(echoR * 1.12f);
             }
 
-            float effFb = hold ? std::max(fb, 0.88f) : fb;
-            float feedInL = hold ? 0.0f : clean;
-            float feedInR = hold ? 0.0f : clean;
+            float effFb = hold ? std::max(fb, 0.85f) : fb;
+            float feedInL = hold ? 0.0f : detailL;
+            float feedInR = hold ? 0.0f : detailR;
 
             float nextL, nextR;
             if (pp) {
                 nextL = feedInL + echoR * effFb;
-                nextR = feedInR * 0.5f + echoL * effFb;
+                nextR = feedInR * 0.65f + echoL * effFb;
             } else {
                 nextL = feedInL + echoL * effFb;
                 nextR = feedInR + echoR * effFb;
             }
 
-            if (mode == 4 || mode == 5 || mode == 7) {
-                float lpAlpha = (mode == 5) ? 0.24f : 0.34f;
-                tapeLpL += lpAlpha * (nextL - tapeLpL);
-                tapeLpR += lpAlpha * (nextR - tapeLpR);
-                nextL = tapeLpL;
-                nextR = tapeLpR;
-            }
+            // Smooth feedback damping so stopping mid-recitation leaves a silky, clean echo tail
+            float tailAlpha = (mode == 4 || mode == 5 || mode == 7) ? 0.22f : 0.30f;
+            tapeLpL += tailAlpha * (nextL - tapeLpL);
+            tapeLpR += tailAlpha * (nextR - tapeLpR);
+            nextL = tapeLpL;
+            nextR = tapeLpR;
 
-            bufL[writeIdx] = std::clamp(nextL, -1.5f, 1.5f);
-            bufR[writeIdx] = std::clamp(nextR, -1.5f, 1.5f);
+            bufL[writeIdx] = std::clamp(nextL, -1.15f, 1.15f);
+            bufR[writeIdx] = std::clamp(nextR, -1.15f, 1.15f);
             writeIdx = (writeIdx + 1) % bufLen;
 
-            echoOutL = echoL * mix * 1.35f;
-            echoOutR = echoR * mix * 1.35f;
+            echoOutL = echoL * mix * 1.12f;
+            echoOutR = echoR * mix * 1.12f;
         }
 
         float combinedL = liveL + echoOutL;
@@ -821,8 +864,12 @@ oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *aud
         float revR = combinedR;
         reverb.processStereo(combinedL, combinedR, revL, revR);
 
-        float finalL = std::tanh(revL * gOut);
-        float finalR = std::tanh(revR * gOut);
+        // Final gentle hiss smoothing + anti-clip speaker limiter
+        hissLpL += 0.54f * (revL - hissLpL);
+        hissLpR += 0.54f * (revR - hissLpR);
+
+        float finalL = softLimitSpeaker(hissLpL * gOut);
+        float finalR = softLimitSpeaker(hissLpR * gOut);
 
         float peakFrame = std::max(std::fabs(finalL), std::fabs(finalR));
         if (peakFrame > maxPeakOut) maxPeakOut = peakFrame;
