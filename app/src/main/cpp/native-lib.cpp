@@ -152,27 +152,27 @@ public:
         float apFb = 0.50f;
 
         switch (type) {
-            case 1: // ROOM
+            case 1:
                 fbBase = 0.55f + size * 0.24f;
                 dampBase = 0.45f;
                 apFb = 0.45f;
                 break;
-            case 2: // HALL
+            case 2:
                 fbBase = 0.72f + size * 0.22f;
                 dampBase = 0.25f;
                 apFb = 0.55f;
                 break;
-            case 3: // PLATE
+            case 3:
                 fbBase = 0.68f + size * 0.24f;
                 dampBase = 0.15f;
                 apFb = 0.62f;
                 break;
-            case 4: // MASJID / CATHEDRAL
+            case 4:
                 fbBase = 0.80f + size * 0.17f;
                 dampBase = 0.12f;
                 apFb = 0.65f;
                 break;
-            default: // OFF
+            default:
                 revMix = 0.0f;
                 return;
         }
@@ -275,7 +275,7 @@ public:
 
 private:
     void writeWavHeader(uint32_t pcmDataBytes) {
-        uint16_t audioFormat = 1; // PCM
+        uint16_t audioFormat = 1;
         uint16_t numCh = static_cast<uint16_t>(channels);
         uint32_t sr = static_cast<uint32_t>(sampleRate);
         uint16_t bitsPerSample = 16;
@@ -349,6 +349,9 @@ public:
             reverb.init(actualSr);
         }
 
+        int32_t burstFrames = inStream->getFramesPerBurst();
+        if (burstFrames <= 0) burstFrames = 192;
+
         oboe::AudioStreamBuilder outBuilder;
         outBuilder.setDirection(oboe::Direction::Output)
             ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
@@ -357,6 +360,7 @@ public:
             ->setContentType(oboe::ContentType::Music)
             ->setChannelCount(kChannelCount)
             ->setSampleRate(actualSr > 0 ? actualSr : kSampleRate)
+            ->setFramesPerCallback(burstFrames)
             ->setFormat(oboe::AudioFormat::Float);
 
         oboe::Result rOut = outBuilder.openStream(outStream);
@@ -368,6 +372,12 @@ public:
                 inStream.reset();
                 return false;
             }
+        }
+
+        // Keep output buffer small for low live-voice latency
+        int32_t outBurst = outStream->getFramesPerBurst();
+        if (outBurst > 0) {
+            outStream->setBufferSizeInFrames(outBurst * 2);
         }
 
         if (outStream->start() != oboe::Result::OK) {
@@ -464,7 +474,6 @@ public:
         float maxPeakIn = 0.0f;
         float maxPeakOut = 0.0f;
 
-        // Scratch stereo buffer for output
         if (outScratch.size() < static_cast<size_t>(numFrames * kChannelCount)) {
             outScratch.resize(static_cast<size_t>(numFrames * kChannelCount));
         }
@@ -474,19 +483,21 @@ public:
             float absRaw = std::fabs(raw);
             if (absRaw > maxPeakIn) maxPeakIn = absRaw;
 
-            // Smooth Noise Gate
             float targetGate = (gateThresh <= 0.0001f || absRaw >= gateThresh) ? 1.0f : 0.0f;
-            float gateCoeff = (targetGate > gateEnv) ? 0.05f : 0.002f;
+            float gateCoeff = (targetGate > gateEnv) ? 0.08f : 0.003f;
             gateEnv += (targetGate - gateEnv) * gateCoeff;
             float clean = raw * gateEnv;
 
-            // 3-Band Vocal EQ
             clean = eqLowL.process(clean);
             clean = eqMidL.process(clean);
             clean = eqHighL.process(clean);
 
-            float finalL = clean;
-            float finalR = clean;
+            // Live direct voice path (instant response)
+            float liveL = isWetOnly ? 0.0f : clean;
+            float liveR = isWetOnly ? 0.0f : clean;
+
+            float echoOutL = 0.0f;
+            float echoOutR = 0.0f;
 
             if (!isBypass) {
                 float effectiveMs = ms;
@@ -495,21 +506,21 @@ public:
                     case 1: effectiveMs = std::clamp(ms, 50.0f, 200.0f); break;
                     case 2: effectiveMs = std::clamp(ms, 200.0f, 800.0f); break;
                     case 3: effectiveMs = std::clamp(ms, 800.0f, 3200.0f); break;
-                    case 4: // ANALOG
-                    case 5: // TAPE
-                    case 6: // MOD
-                    case 7: // WARM
+                    case 4:
+                    case 5:
+                    case 6:
+                    case 7:
                     default:
                         effectiveMs = std::clamp(ms, 30.0f, 2000.0f);
                         break;
                 }
 
                 float modOffset = 0.0f;
-                if (mode == 5) { // TAPE flutter
+                if (mode == 5) {
                     modPhase += 2.0f * kPi * 1.4f / static_cast<float>(sr);
                     if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
                     modOffset = std::sin(modPhase) * 1.8f;
-                } else if (mode == 6) { // MOD chorus/detune
+                } else if (mode == 6) {
                     modPhase += 2.0f * kPi * 2.6f / static_cast<float>(sr);
                     if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
                     modOffset = std::sin(modPhase) * 4.5f;
@@ -521,7 +532,7 @@ public:
                 float echoL = readInterpolated(bufL, delaySamplesF);
                 float echoR = readInterpolated(bufR, pp ? delaySamplesF * 1.035f : delaySamplesF);
 
-                if (mode == 4 || mode == 7) { // ANALOG / WARM soft saturation & roll-off
+                if (mode == 4 || mode == 7) {
                     echoL = std::tanh(echoL * 1.25f);
                     echoR = std::tanh(echoR * 1.25f);
                 }
@@ -551,19 +562,19 @@ public:
                 bufR[writeIdx] = std::clamp(nextR, -1.5f, 1.5f);
                 writeIdx = (writeIdx + 1) % bufLen;
 
-                float dryL = isWetOnly ? 0.0f : clean;
-                float dryR = isWetOnly ? 0.0f : clean;
-
-                finalL = dryL + echoL * mix * 1.35f;
-                finalR = dryR + echoR * mix * 1.35f;
+                echoOutL = echoL * mix * 1.35f;
+                echoOutR = echoR * mix * 1.35f;
             }
 
-            float revL = finalL;
-            float revR = finalR;
-            reverb.processStereo(finalL, finalR, revL, revR);
+            float combinedL = liveL + echoOutL;
+            float combinedR = liveR + echoOutR;
 
-            finalL = std::tanh(revL * gOut);
-            finalR = std::tanh(revR * gOut);
+            float revL = combinedL;
+            float revR = combinedR;
+            reverb.processStereo(combinedL, combinedR, revL, revR);
+
+            float finalL = std::tanh(revL * gOut);
+            float finalR = std::tanh(revR * gOut);
 
             float peakFrame = std::max(std::fabs(finalL), std::fabs(finalR));
             if (peakFrame > maxPeakOut) maxPeakOut = peakFrame;
@@ -574,13 +585,13 @@ public:
 
         recorder.writeSamples(outScratch.data(), numFrames);
 
-        // Push to output stream non-blockingly
+        // Non-blocking write so live input callback is never held back
         int32_t framesWritten = 0;
         while (framesWritten < numFrames) {
             auto res = outStream->write(
                 outScratch.data() + framesWritten * 2,
                 numFrames - framesWritten,
-                2000000 // 2ms timeout
+                0
             );
             if (!res || res.value() <= 0) break;
             framesWritten += res.value();
