@@ -499,7 +499,7 @@ private:
     std::atomic<float> eqHighDb{2.0f};
 
     std::atomic<float> inGain{1.35f};
-    std::atomic<float> outGain{1.5f};
+    std::atomic<float> outGain{1.6f};
     std::atomic<float> noiseGate{0.008f};
     std::atomic<float> vocalBoost{0.65f};
 
@@ -536,7 +536,7 @@ bool DigitalDelayEngine::start() {
     inBuilder.setAudioApi(oboe::AudioApi::AAudio)
         ->setDirection(oboe::Direction::Input)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-        ->setSharingMode(oboe::SharingMode::Exclusive)
+        ->setSharingMode(oboe::SharingMode::Shared)
         ->setInputPreset(oboe::InputPreset::VoiceRecognition)
         ->setChannelCount(oboe::ChannelCount::Mono)
         ->setSampleRate(kSampleRate)
@@ -571,7 +571,7 @@ bool DigitalDelayEngine::start() {
     outBuilder.setAudioApi(inStream->getAudioApi())
         ->setDirection(oboe::Direction::Output)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-        ->setSharingMode(oboe::SharingMode::Exclusive)
+        ->setSharingMode(oboe::SharingMode::Shared)
         ->setUsage(oboe::Usage::Media)
         ->setContentType(oboe::ContentType::Music)
         ->setChannelCount(kChannelCount)
@@ -582,7 +582,8 @@ bool DigitalDelayEngine::start() {
 
     oboe::Result rOut = outBuilder.openStream(outStream);
     if (rOut != oboe::Result::OK) {
-        outBuilder.setSharingMode(oboe::SharingMode::Shared);
+        outBuilder.setAudioApi(oboe::AudioApi::Unspecified)
+            ->setSharingMode(oboe::SharingMode::Shared);
         rOut = outBuilder.openStream(outStream);
         if (rOut != oboe::Result::OK) {
             cleanupStreams();
