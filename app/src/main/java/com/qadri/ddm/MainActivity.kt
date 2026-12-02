@@ -5,7 +5,9 @@ import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.*
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.*
 import android.provider.MediaStore
@@ -18,7 +20,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 class MainActivity : AppCompatActivity() {
@@ -41,17 +45,18 @@ class MainActivity : AppCompatActivity() {
     // Reverb state (0=Off, 1=Room, 2=Hall, 3=Plate, 4=Masjid)
     private var revType = 2
     private var revSize = 0.55f
-    private var revMix = 0.25f
+    private var revMix = 0.20f
 
-    // 3-Band EQ state (-12..+12 dB)
-    private var eqLow = 0.0f
-    private var eqMid = 1.5f
-    private var eqHigh = 2.0f
+    // 3-Band EQ state (-12..+12 dB) — Warm, full-bodied & hiss-safe defaults
+    private var eqLow = 2.2f
+    private var eqMid = 1.2f
+    private var eqHigh = 0.0f
 
-    // I/O & Noise Gate
-    private var inGain = 1.2f
-    private var outGain = 1.4f
-    private var noiseGate = 0.012f
+    // I/O & Vocal Body
+    private var inGain = 0.92f
+    private var outGain = 1.08f
+    private var noiseGate = 0.0f
+    private var vocalBoost = 0.55f
     private var wetOnly = false
 
     // UI references
@@ -81,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var navBypassBtn: Button
 
     private val modeNames = arrayOf("50ms", "200ms", "800ms", "3200ms", "ANALOG", "TAPE", "MOD", "WARM")
+    private val revNames = arrayOf("OFF", "ROOM", "HALL", "PLATE", "MASJID")
 
     private val handler = Handler(Looper.getMainLooper())
     private val meterRunnable = object : Runnable {
@@ -100,6 +106,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val REQ_AUDIO_PERM = 1001
         init {
             System.loadLibrary("ddm_audio")
         }
@@ -111,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     private external fun setReverbParams(type: Int, size: Float, mix: Float)
     private external fun setEqParams(lowDb: Float, midDb: Float, highDb: Float)
     private external fun setIoParams(inGain: Float, outGain: Float, noiseGate: Float, wetOnly: Boolean)
+    private external fun setVocalBoost(boost: Float)
     private external fun getLevels(): FloatArray
     private external fun startRecording(path: String): Boolean
     private external fun stopRecording()
@@ -131,7 +139,7 @@ class MainActivity : AppCompatActivity() {
             1 -> Pair(50f, 200f)
             2 -> Pair(200f, 800f)
             3 -> Pair(800f, 3200f)
-            else -> Pair(50f, 1200f) // ANALOG, TAPE, MOD, WARM
+            else -> Pair(50f, 1200f)
         }
     }
 
@@ -143,7 +151,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#0D0F14"))
         }
 
-        // Full-Screen Pedal Container (no empty black gap at bottom)
         val pedalWrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -167,7 +174,6 @@ class MainActivity : AppCompatActivity() {
         }
         pedalBody.addView(topPanel)
 
-        // Meters + Check LED row
         val topHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -204,7 +210,7 @@ class MainActivity : AppCompatActivity() {
         topHeader.addView(ledCol)
 
         val modeHint = TextView(this).apply {
-            text = "8-MODE PRO\nBOSS DSP"
+            text = "8-MODE PRO\nSTEREO DSP"
             textSize = 9f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#80DEEA"))
@@ -214,7 +220,7 @@ class MainActivity : AppCompatActivity() {
         topHeader.addView(modeHint)
         topPanel.addView(topHeader)
 
-        // 4 Blue Knobs Row (3 standard + 1 labeled 8-Mode Dial)
+        // 4 Knobs Row
         val knobRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -240,7 +246,6 @@ class MainActivity : AppCompatActivity() {
         }
         knobTime = k3.first; valTime = k3.second
 
-        // Mode Dial Column (wider so 8 labels fit cleanly around knob)
         val modeCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -288,7 +293,6 @@ class MainActivity : AppCompatActivity() {
         }
         pedalBody.addView(midGrid)
 
-        // Row 1: Record & Ping-Pong
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -304,7 +308,6 @@ class MainActivity : AppCompatActivity() {
         row1.addView(recLbl); row1.addView(btnRec); row1.addView(btnPingPong); row1.addView(ppLbl)
         midGrid.addView(row1)
 
-        // Row 2: POWER (ON/OFF) & HOLD LOOP (Swapped as requested!)
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -336,7 +339,6 @@ class MainActivity : AppCompatActivity() {
         row2.addView(pwrLblWrap); row2.addView(btnPower); row2.addView(btnHold); row2.addView(holdLbl)
         midGrid.addView(row2)
 
-        // Single / Dual (0ms Mixer) pill bar
         val pillWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundedBg("#DDD5C2", 20)
@@ -364,7 +366,6 @@ class MainActivity : AppCompatActivity() {
         pillWrap.addView(btnDual)
         midGrid.addView(pillWrap)
 
-        // Brand Title
         pedalBody.addView(TextView(this).apply {
             text = "Digital Delay MAX"
             textSize = 26f
@@ -374,7 +375,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(2))
         })
         pedalBody.addView(TextView(this).apply {
-            text = "@madni  •  PRO DSP ENGINE"
+            text = "@madni  •  PRO STEREO DSP"
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#4A6FA5"))
@@ -382,7 +383,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(10))
         })
 
-        // ---------- BOTTOM DDM TAP TEMPO FOOTSWITCH (Fills remaining screen!) ----------
+        // ---------- BOTTOM DDM TAP TEMPO FOOTSWITCH ----------
         val footPedal = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -438,10 +439,10 @@ class MainActivity : AppCompatActivity() {
 
         outer.addView(pedalWrap)
 
-        // ================= BOTTOM NAVIGATION BAR =================
+        // ================= PRO STUDIO BOTTOM NAVIGATION BAR =================
         val navBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#14171F"))
+            background = roundedBg("#12161F", 0, "#242B38", 1)
             setPadding(dp(6), dp(8), dp(6), dp(10))
         }
 
@@ -453,10 +454,10 @@ class MainActivity : AppCompatActivity() {
                 syncAll(updateKnobs = false)
             }
         }
-        val navRev = makeNavBtn("🌊\nREVERB") { showReverbDialog() }
-        val navPreset = makeNavBtn("⭐\nPRESETS") { showPresetsDialog() }
-        val navEq = makeNavBtn("🎚\nEQ") { showEqDialog() }
-        val navSet = makeNavBtn("⚙\nSETTINGS") { showSettingsDialog() }
+        val navRev = makeNavBtn("〰\nREVERB") { showReverbDialog() }
+        val navPreset = makeNavBtn("★\nPRESETS") { showPresetsDialog() }
+        val navEq = makeNavBtn("≡\nTONE EQ") { showEqDialog() }
+        val navSet = makeNavBtn("❖\nSTUDIO", isAccent = true) { showSettingsDialog() }
 
         navBar.addView(navBypassBtn)
         navBar.addView(navRev)
@@ -470,12 +471,151 @@ class MainActivity : AppCompatActivity() {
         handler.post(meterRunnable)
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        handler.removeCallbacks(meterRunnable)
+        if (isRecording) {
+            stopRecording()
+            isRecording = false
+        }
+        if (isRunning) {
+            stopEngine()
+            isRunning = false
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_AUDIO_PERM && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            toggleEngine()
+        } else {
+            Toast.makeText(this, "Mic permission zaroori hai", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun toggleEngine() {
+        if (!isRunning) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO_PERM)
+                return
+            }
+            val ok = startEngine()
+            if (ok) {
+                isRunning = true
+                syncAll(updateKnobs = false)
+                Toast.makeText(this, "Live Studio Engine ON", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Audio engine start nahi ho saka", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            if (isRecording) toggleRecording()
+            stopEngine()
+            isRunning = false
+            syncAll(updateKnobs = false)
+            Toast.makeText(this, "Engine OFF", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun toggleRecording() {
+        if (!isRunning) {
+            Toast.makeText(this, "Pehle LIVE MIC ON karein", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!isRecording) {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val f = File(cacheDir, "DDM_Studio_$stamp.wav")
+            if (startRecording(f.absolutePath)) {
+                currentRecFile = f
+                isRecording = true
+                syncAll(updateKnobs = false)
+                Toast.makeText(this, "Studio WAV Recording Started", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Recording start nahi hui", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            stopRecording()
+            isRecording = false
+            syncAll(updateKnobs = false)
+            currentRecFile?.let { saveWavToMusic(it) }
+        }
+    }
+
+    private fun saveWavToMusic(file: File) {
+        if (!file.exists()) return
+        try {
+            val resolver = contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, file.name)
+                put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/DigitalDelayMAX")
+                }
+            }
+            val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(file).use { input -> input.copyTo(out) }
+                }
+                Toast.makeText(this, "Saved: Music/DigitalDelayMAX/${file.name}", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Save error: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun syncAll(updateKnobs: Boolean) {
+        setDelayParams(delayMs, feedback, echoMix, delayMode, pingPong, holdLoop, bypass)
+        setReverbParams(revType, revSize, revMix)
+        setEqParams(eqLow, eqMid, eqHigh)
+        setIoParams(inGain, outGain, noiseGate, wetOnly)
+        setVocalBoost(vocalBoost)
+
+        valLevel.text = "${(echoMix * 100).roundToInt()}%"
+        valFeedback.text = "${(feedback * 100).roundToInt()}%"
+        valTime.text = "${delayMs.roundToInt()}ms"
+        valMode.text = modeNames[delayMode.coerceIn(0, modeNames.lastIndex)]
+        tapPedalText.text = "TAP TEMPO  ($bpm BPM)"
+
+        if (updateKnobs) {
+            knobLevel.setValue(echoMix)
+            knobFeedback.setValue((feedback / 0.90f).coerceIn(0f, 1f))
+            val (minMs, maxMs) = getModeRange(delayMode)
+            val normTime = ((delayMs - minMs) / (maxMs - minMs).coerceAtLeast(1f)).coerceIn(0f, 1f)
+            knobTime.setValue(normTime)
+            knobMode.setMode(delayMode)
+        }
+
+        checkLed.background = roundedBg(
+            when {
+                !isRunning -> "#4A1515"
+                bypass -> "#FFB300"
+                else -> "#00E676"
+            }, 8, "#222222", 1
+        )
+        tapLed.background = roundedBg(if (isRunning && !bypass) "#00E676" else "#2979FF", 6)
+
+        txtPowerSub.text = if (isRunning) "Status: LIVE" else "Status: OFF"
+        txtPowerSub.setTextColor(Color.parseColor(if (isRunning) "#2E7D32" else "#457B9D"))
+
+        btnPower.background = roundedBg(if (isRunning) "#00C853" else "#1D4E89", 10, "#0D2B4E", 1)
+        btnRec.background = roundedBg(if (isRecording) "#D50000" else "#1D4E89", 10, "#0D2B4E", 1)
+        btnRec.text = if (isRecording) "■ STOP" else "● REC"
+        btnPingPong.background = roundedBg(if (pingPong) "#00838F" else "#455A64", 10, "#0D2B4E", 1)
+        btnHold.background = roundedBg(if (holdLoop) "#F57C00" else "#1D4E89", 10, "#0D2B4E", 1)
+
+        btnSingle.background = if (!wetOnly) roundedBg("#1D4E89", 18) else null
+        btnSingle.setTextColor(Color.parseColor(if (!wetOnly) "#FFFFFF" else "#4A5568"))
+        btnDual.background = if (wetOnly) roundedBg("#1D4E89", 18) else null
+        btnDual.setTextColor(Color.parseColor(if (wetOnly) "#FFFFFF" else "#4A5568"))
+
+        navBypassBtn.setTextColor(Color.parseColor(if (isRunning && bypass) "#FFD54F" else "#CFD8DC"))
+    }
+
     private fun handleTapTempo() {
         val now = System.currentTimeMillis()
         val diff = now - lastTapTime
         lastTapTime = now
 
-        // Flash tap LED
         tapLed.background = roundedBg("#00E5FF", 6)
         handler.postDelayed({
             tapLed.background = roundedBg(if (isRunning && !bypass) "#00E676" else "#2979FF", 6)
@@ -487,6 +627,290 @@ class MainActivity : AppCompatActivity() {
             syncAll(updateKnobs = true)
         }
     }
+
+    // ================= PRO STUDIO DIALOG BUILDERS =================
+
+    private fun showProDialog(title: String, subtitle: String, contentBuilder: (LinearLayout, AlertDialog) -> Unit) {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg("#131822", 20, "#2A364B", 2)
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(12))
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = title
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FFFFFF"))
+        })
+        titleCol.addView(TextView(this).apply {
+            text = subtitle
+            textSize = 11f
+            setTextColor(Color.parseColor("#64B5F6"))
+        })
+        header.addView(titleCol)
+
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#B0BEC5"))
+            gravity = Gravity.CENTER
+            background = roundedBg("#1E2636", 14, "#324056", 1)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+        }
+        header.addView(closeBtn)
+        root.addView(header)
+
+        val divider = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                bottomMargin = dp(12)
+            }
+            setBackgroundColor(Color.parseColor("#253043"))
+        }
+        root.addView(divider)
+
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val scroll = ScrollView(this).apply {
+            addView(body)
+        }
+        root.addView(scroll)
+
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        closeBtn.setOnClickListener { dialog.dismiss() }
+        contentBuilder(body, dialog)
+        dialog.show()
+    }
+
+    private fun addProSlider(
+        parent: LinearLayout,
+        label: String,
+        minVal: Float,
+        maxVal: Float,
+        currentVal: Float,
+        formatVal: (Float) -> String,
+        onChange: (Float) -> Unit
+    ) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg("#1A2130", 14, "#283347", 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(TextView(this).apply {
+            text = label
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E3F2FD"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val badge = TextView(this).apply {
+            text = formatVal(currentVal)
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#00E5FF"))
+            background = roundedBg("#101722", 8, "#264059", 1)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+        }
+        row.addView(badge)
+        card.addView(row)
+
+        val seek = SeekBar(this).apply {
+            max = 100
+            progress = (((currentVal - minVal) / (maxVal - minVal)) * 100f).roundToInt().coerceIn(0, 100)
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#00B0FF"))
+            thumbTintList = ColorStateList.valueOf(Color.parseColor("#00E5FF"))
+            setPadding(dp(6), dp(8), dp(6), dp(2))
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = minVal + (p / 100f) * (maxVal - minVal)
+                    badge.text = formatVal(v)
+                    onChange(v)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        card.addView(seek)
+        parent.addView(card)
+    }
+
+    private fun showSettingsDialog() {
+        showProDialog("❖ STUDIO SETTINGS", "Stereo Output • Warm Vocal • Speaker Safe") { body, dialog ->
+            addProSlider(body, "VOCAL BODY / BOOST (Bhari Aawaj)", 0f, 1f, vocalBoost, { "${(it * 100).roundToInt()}%" }) {
+                vocalBoost = it
+                syncAll(updateKnobs = false)
+            }
+            addProSlider(body, "MIC INPUT GAIN", 0.2f, 2.2f, inGain, { String.format(Locale.US, "%.2fx", it) }) {
+                inGain = it
+                syncAll(updateKnobs = false)
+            }
+            addProSlider(body, "SPEAKER OUTPUT GAIN", 0.2f, 2.2f, outGain, { String.format(Locale.US, "%.2fx", it) }) {
+                outGain = it
+                syncAll(updateKnobs = false)
+            }
+
+            // Reset Button
+            val resetBtn = Button(this).apply {
+                text = "RESET TO STUDIO DEFAULT"
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                background = roundedBg("#1565C0", 12, "#42A5F5", 1)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)).apply {
+                    topMargin = dp(6)
+                }
+                setOnClickListener {
+                    vocalBoost = 0.55f
+                    inGain = 0.92f
+                    outGain = 1.08f
+                    eqLow = 2.2f
+                    eqMid = 1.2f
+                    eqHigh = 0.0f
+                    syncAll(updateKnobs = true)
+                    Toast.makeText(this@MainActivity, "Studio Default Applied", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                }
+            }
+            body.addView(resetBtn)
+        }
+    }
+
+    private fun showEqDialog() {
+        showProDialog("≡ 3-BAND VOCAL EQ", "Natural Full-Bodied Tone Control") { body, _ ->
+            addProSlider(body, "LOW / BASS BODY (165 Hz)", -12f, 12f, eqLow, { String.format(Locale.US, "%+.1f dB", it) }) {
+                eqLow = it
+                syncAll(updateKnobs = false)
+            }
+            addProSlider(body, "MID / CLARITY (950 Hz)", -12f, 12f, eqMid, { String.format(Locale.US, "%+.1f dB", it) }) {
+                eqMid = it
+                syncAll(updateKnobs = false)
+            }
+            addProSlider(body, "HIGH / AIR (3.5 kHz)", -12f, 12f, eqHigh, { String.format(Locale.US, "%+.1f dB", it) }) {
+                eqHigh = it
+                syncAll(updateKnobs = false)
+            }
+        }
+    }
+
+    private fun showReverbDialog() {
+        showProDialog("〰 STUDIO REVERB", "Smooth Stereo Tail & Ambience") { body, dialog ->
+            val typeRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+            revNames.forEachIndexed { idx, name ->
+                val b = TextView(this).apply {
+                    text = name
+                    textSize = 10f
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    background = roundedBg(if (revType == idx) "#00B0FF" else "#1E2636", 10, "#33425B", 1)
+                    setPadding(0, dp(10), 0, dp(10))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) leftMargin = dp(4)
+                    }
+                    setOnClickListener {
+                        revType = idx
+                        syncAll(updateKnobs = false)
+                        dialog.dismiss()
+                        showReverbDialog()
+                    }
+                }
+                typeRow.addView(b)
+            }
+            body.addView(typeRow)
+
+            addProSlider(body, "ROOM / HALL SIZE", 0.1f, 0.95f, revSize, { "${(it * 100).roundToInt()}%" }) {
+                revSize = it
+                syncAll(updateKnobs = false)
+            }
+            addProSlider(body, "REVERB MIX", 0f, 0.85f, revMix, { "${(it * 100).roundToInt()}%" }) {
+                revMix = it
+                syncAll(updateKnobs = false)
+            }
+        }
+    }
+
+    private fun showPresetsDialog() {
+        showProDialog("★ PRO VOCAL PRESETS", "One-Tap Recitation & Live Speaker Setup") { body, dialog ->
+            val presets = listOf(
+                Triple("Live Speaker Warm", "Bhari aawaj + smooth echo", {
+                    delayMode = 2; delayMs = 360f; feedback = 0.44f; echoMix = 0.50f
+                    revType = 2; revSize = 0.50f; revMix = 0.18f
+                    eqLow = 2.5f; eqMid = 1.5f; eqHigh = -0.5f; vocalBoost = 0.60f
+                }),
+                Triple("Masjid / Mehfil Long", "Deep smooth hall tail", {
+                    delayMode = 2; delayMs = 520f; feedback = 0.56f; echoMix = 0.58f
+                    revType = 4; revSize = 0.72f; revMix = 0.28f
+                    eqLow = 2.0f; eqMid = 1.2f; eqHigh = 0.0f; vocalBoost = 0.55f
+                }),
+                Triple("Studio Recording Clean", "Detailed stereo clarity", {
+                    delayMode = 1; delayMs = 190f; feedback = 0.35f; echoMix = 0.38f
+                    revType = 3; revSize = 0.45f; revMix = 0.16f
+                    eqLow = 1.8f; eqMid = 1.4f; eqHigh = 0.8f; vocalBoost = 0.50f
+                }),
+                Triple("Original Dry + Soft Echo", "Natural voice first", {
+                    delayMode = 7; delayMs = 310f; feedback = 0.32f; echoMix = 0.32f
+                    revType = 1; revSize = 0.35f; revMix = 0.10f
+                    eqLow = 2.0f; eqMid = 1.0f; eqHigh = 0.0f; vocalBoost = 0.45f
+                })
+            )
+
+            presets.forEach { (name, desc, applyFn) ->
+                val item = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundedBg("#1A2130", 14, "#2B3850", 1)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(8)
+                    }
+                    setOnClickListener {
+                        applyFn()
+                        bpm = (60000f / delayMs.coerceAtLeast(60f)).toInt()
+                        syncAll(updateKnobs = true)
+                        Toast.makeText(this@MainActivity, "Preset: $name", Toast.LENGTH_SHORT).show()
+                        dialog.dismiss()
+                    }
+                }
+                item.addView(TextView(this).apply {
+                    text = name
+                    textSize = 14f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                })
+                item.addView(TextView(this).apply {
+                    text = desc
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#80DEEA"))
+                })
+                body.addView(item)
+            }
+        }
+    }
+
+    // ================= UI HELPER VIEWS =================
 
     private fun makeMeterRow(label: String, meter: LedMeterView): LinearLayout {
         return LinearLayout(this).apply {
@@ -529,20 +953,20 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#4FC3F7"))
             gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, 0)
+            setPadding(0, dp(4), 0, 0)
         }
         col.addView(knob)
         col.addView(valTxt)
         return Triple(knob, valTxt, col)
     }
 
-    private fun makeSideLabel(top: String, sub: String, grav: Int): LinearLayout {
+    private fun makeSideLabel(title: String, sub: String, grav: Int): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = grav
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             addView(TextView(context).apply {
-                text = top
+                text = title
                 textSize = 12f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor("#1D3557"))
@@ -563,548 +987,186 @@ class MainActivity : AppCompatActivity() {
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            background = roundedBg("#2B59C3", 10, "#1A3A8A", 1)
-            layoutParams = LinearLayout.LayoutParams(dp(76), dp(38)).apply {
-                setMargins(dp(4), 0, dp(4), 0)
+            background = roundedBg("#1D4E89", 10, "#0D2B4E", 1)
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(84), dp(38)).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
             }
-            setPadding(0, 0, 0, 0)
             setOnClickListener { onClick() }
         }
     }
 
-    private fun makeNavBtn(label: String, onClick: () -> Unit): Button {
+    private fun makeNavBtn(label: String, isAccent: Boolean = false, onClick: () -> Unit): Button {
         return Button(this).apply {
             text = label
             textSize = 10f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#CFD8DC"))
-            background = roundedBg("#222633", 10, "#32384A", 1)
-            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-                setMargins(dp(3), 0, dp(3), 0)
+            setTextColor(Color.parseColor(if (isAccent) "#00E5FF" else "#CFD8DC"))
+            background = roundedBg(if (isAccent) "#1A293D" else "#191E2A", 12, if (isAccent) "#00B0FF" else "#2A3242", 1)
+            setPadding(0, dp(6), 0, dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply {
+                leftMargin = dp(3)
+                rightMargin = dp(3)
             }
-            setPadding(0, dp(2), 0, dp(2))
             setOnClickListener { onClick() }
         }
     }
 
-    private fun syncAll(updateKnobs: Boolean) {
-        if (updateKnobs) {
-            knobLevel.setValue(echoMix)
-            knobFeedback.setValue((feedback / 0.90f).coerceIn(0f, 1f))
-            val (minMs, maxMs) = getModeRange(delayMode)
-            val normTime = ((delayMs - minMs) / (maxMs - minMs)).coerceIn(0f, 1f)
-            knobTime.setValue(normTime)
-            knobMode.setMode(delayMode)
+    // ================= CUSTOM VIEWS =================
+
+    class LedMeterView(context: Context) : View(context) {
+        private var level = 0f
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        fun setLevel(v: Float) {
+            level = v.coerceIn(0f, 1f)
+            invalidate()
         }
 
-        valLevel.text = "${(echoMix * 100).toInt()}%"
-        valFeedback.text = "${(feedback * 100).toInt()}%"
-        valTime.text = "${delayMs.toInt()}ms"
-        valMode.text = modeNames[delayMode.coerceIn(0, 7)]
-        tapPedalText.text = "TAP TEMPO  ($bpm BPM)"
-
-        btnPingPong.background = roundedBg(if (pingPong) "#1E88E5" else "#546E7A", 10)
-        btnHold.background = roundedBg(if (holdLoop) "#E65100" else "#2B59C3", 10)
-        btnRec.background = roundedBg(if (isRecording) "#D32F2F" else "#2B59C3", 10)
-        btnRec.text = if (isRecording) "■ STOP" else "● REC"
-
-        btnSingle.background = roundedBg(if (!wetOnly) "#2B59C3" else "#DDD5C2", 18)
-        btnSingle.setTextColor(if (!wetOnly) Color.WHITE else Color.parseColor("#333333"))
-        btnDual.background = roundedBg(if (wetOnly) "#2B59C3" else "#DDD5C2", 18)
-        btnDual.setTextColor(if (wetOnly) Color.WHITE else Color.parseColor("#333333"))
-
-        if (!isRunning) {
-            checkLed.background = roundedBg("#4A1515", 8)
-            tapLed.background = roundedBg("#2979FF", 6)
-            btnPower.text = "MIC OFF"
-            btnPower.background = roundedBg("#455A64", 10)
-            txtPowerSub.text = "Status: OFF"
-            navBypassBtn.text = "⚡\nBYPASS"
-            navBypassBtn.background = roundedBg("#222633", 10, "#32384A", 1)
-        } else if (bypass) {
-            checkLed.background = roundedBg("#FF8F00", 8)
-            tapLed.background = roundedBg("#FF8F00", 6)
-            btnPower.text = "LIVE ON"
-            btnPower.background = roundedBg("#2E7D32", 10)
-            txtPowerSub.text = "Bypass: ON"
-            navBypassBtn.text = "⚡\nBYPASS ON"
-            navBypassBtn.background = roundedBg("#E65100", 10, "#FFB74D", 1)
-        } else {
-            checkLed.background = roundedBg("#FF1744", 8)
-            tapLed.background = roundedBg("#00E676", 6)
-            btnPower.text = "LIVE ON"
-            btnPower.background = roundedBg("#2E7D32", 10)
-            txtPowerSub.text = "Status: LIVE"
-            navBypassBtn.text = "⚡\nACTIVE"
-            navBypassBtn.background = roundedBg("#1B5E20", 10, "#4CAF50", 1)
-        }
-
-        setDelayParams(delayMs, feedback, echoMix, delayMode, pingPong, holdLoop, bypass)
-        setReverbParams(revType, revSize, revMix)
-        setEqParams(eqLow, eqMid, eqHigh)
-        setIoParams(inGain, outGain, noiseGate, wetOnly)
-    }
-
-    private fun toggleEngine() {
-        if (!isRunning) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
-                return
-            }
-            if (startEngine()) {
-                isRunning = true
-                bypass = false
-                syncAll(updateKnobs = false)
-            } else {
-                Toast.makeText(this, "Audio Engine start nahi hua", Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            if (isRecording) toggleRecording()
-            stopEngine()
-            isRunning = false
-            syncAll(updateKnobs = false)
-        }
-    }
-
-    private fun toggleRecording() {
-        if (!isRunning) {
-            Toast.makeText(this, "Pehle LIVE MIC ON karein", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (!isRecording) {
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val dir = getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir
-            val f = File(dir, "DDM_Pro_$stamp.wav")
-            currentRecFile = f
-            if (startRecording(f.absolutePath)) {
-                isRecording = true
-                syncAll(updateKnobs = false)
-                Toast.makeText(this, "Studio WAV Recording Started!", Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            stopRecording()
-            isRecording = false
-            syncAll(updateKnobs = false)
-            val src = currentRecFile
-            if (src != null && src.exists()) {
-                exportWavToMusic(src)
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val segs = 12
+            val gap = 4f
+            val w = (width - gap * (segs - 1)) / segs
+            val lit = (level * segs).roundToInt()
+            for (i in 0 until segs) {
+                paint.color = when {
+                    i >= lit -> Color.parseColor("#263238")
+                    i >= 10 -> Color.parseColor("#FF1744")
+                    i >= 7 -> Color.parseColor("#FFC400")
+                    else -> Color.parseColor("#00E676")
+                }
+                val left = i * (w + gap)
+                canvas.drawRoundRect(left, 1f, left + w, height - 1f, 3f, 3f, paint)
             }
         }
     }
 
-    private fun exportWavToMusic(src: File) {
-        try {
-            val values = ContentValues().apply {
-                put(MediaStore.Audio.Media.DISPLAY_NAME, src.name)
-                put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/DigitalDelayMAX")
+    class RotaryKnobView(context: Context) : View(context) {
+        private var value = 0.5f
+        private var lastY = 0f
+        var onValueChanged: ((Float) -> Unit)? = null
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        fun setValue(v: Float) {
+            value = v.coerceIn(0f, 1f)
+            invalidate()
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastY = event.y
+                    parent.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = lastY - event.y
+                    lastY = event.y
+                    value = (value + dy / 220f).coerceIn(0f, 1f)
+                    onValueChanged?.invoke(value)
+                    invalidate()
+                    return true
                 }
             }
-            val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(src).use { inp -> inp.copyTo(out) }
-                }
-                Toast.makeText(this, "Saved: Music/DigitalDelayMAX/${src.name}", Toast.LENGTH_LONG).show()
-                return
-            }
-        } catch (_: Exception) {}
-        Toast.makeText(this, "Saved: ${src.absolutePath}", Toast.LENGTH_LONG).show()
-    }
-
-    // ================= REVERB DIALOG =================
-    private fun showReverbDialog() {
-        val box = makeDialogBox()
-        val types = arrayOf("OFF", "ROOM", "HALL", "PLATE", "MASJID")
-        val typeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val btns = mutableListOf<Button>()
-
-        fun refreshTypes() {
-            for (i in btns.indices) {
-                btns[i].background = roundedBg(if (revType == i) "#00ACC1" else "#2A2F3D", 8)
-            }
+            return super.onTouchEvent(event)
         }
 
-        for (i in types.indices) {
-            val b = Button(this).apply {
-                text = types[i]
-                textSize = 9.5f
-                setTextColor(Color.WHITE)
-                layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { setMargins(dp(2), 0, dp(2), 0) }
-                setPadding(0, 0, 0, 0)
-                setOnClickListener {
-                    revType = i
-                    refreshTypes()
-                    syncAll(updateKnobs = false)
-                }
-            }
-            btns.add(b)
-            typeRow.addView(b)
-        }
-        refreshTypes()
-        box.addView(typeRow)
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = (minOf(width, height) / 2f) - 6f
 
-        addDialogSlider(box, "REVERB SIZE / DECAY", 100, (revSize * 100).toInt(), { "$it%" }) { p ->
-            revSize = (p / 100f).coerceIn(0.1f, 0.95f)
-            syncAll(updateKnobs = false)
-        }
-        addDialogSlider(box, "REVERB LEVEL (MIX)", 85, (revMix * 100).toInt(), { "$it%" }) { p ->
-            revMix = p / 100f
-            syncAll(updateKnobs = false)
-        }
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#0D131D")
+            canvas.drawCircle(cx, cy, r, paint)
 
-        AlertDialog.Builder(this).setTitle("PRO REVERB ENGINE").setView(box).setPositiveButton("DONE", null).show()
-    }
+            paint.color = Color.parseColor("#1E88E5")
+            canvas.drawCircle(cx, cy, r * 0.78f, paint)
 
-    // ================= 3-BAND EQ DIALOG =================
-    private fun showEqDialog() {
-        val box = makeDialogBox()
-        addDialogSlider(box, "BASS (LOW 130Hz)", 24, (eqLow + 12).toInt(), { "${it - 12} dB" }) { p ->
-            eqLow = (p - 12).toFloat()
-            syncAll(updateKnobs = false)
-        }
-        addDialogSlider(box, "VOCAL (MID 1.1kHz)", 24, (eqMid + 12).toInt(), { "${it - 12} dB" }) { p ->
-            eqMid = (p - 12).toFloat()
-            syncAll(updateKnobs = false)
-        }
-        addDialogSlider(box, "CLARITY (TREBLE 4.8kHz)", 24, (eqHigh + 12).toInt(), { "${it - 12} dB" }) { p ->
-            eqHigh = (p - 12).toFloat()
-            syncAll(updateKnobs = false)
-        }
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 3f
+            paint.color = Color.parseColor("#80D8FF")
+            canvas.drawCircle(cx, cy, r * 0.78f, paint)
 
-        AlertDialog.Builder(this)
-            .setTitle("STUDIO 3-BAND EQ")
-            .setView(box)
-            .setNeutralButton("RESET EQ") { _, _ ->
-                eqLow = 0f; eqMid = 0f; eqHigh = 0f
-                syncAll(updateKnobs = false)
-            }
-            .setPositiveButton("DONE", null)
-            .show()
-    }
+            val angleDeg = 135f + value * 270f
+            val rad = Math.toRadians(angleDeg.toDouble())
+            val x2 = cx + (r * 0.65f * cos(rad)).toFloat()
+            val y2 = cy + (r * 0.65f * sin(rad)).toFloat()
 
-    // ================= PRESETS DIALOG =================
-    private fun showPresetsDialog() {
-        val names = arrayOf(
-            "1. MEHFIL PRO (BOSS DD-8 Analog)",
-            "2. NAAT HALL (Deep Hall + Clear Vocal)",
-            "3. MASJID ECHO (Wide Cathedral + Mod)",
-            "4. VINTAGE TAPE (Space Echo Warmth)",
-            "5. BIG STAGE PA (Dual-Tap Warm Echo)"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("SELECT PRO PRESET")
-            .setItems(names) { _, which ->
-                when (which) {
-                    0 -> { delayMode = 4; delayMs = 380f; feedback = 0.48f; echoMix = 0.55f; pingPong = true; revType = 2; revSize = 0.55f; revMix = 0.25f; eqLow = 0f; eqMid = 2f; eqHigh = 2.5f }
-                    1 -> { delayMode = 2; delayMs = 430f; feedback = 0.54f; echoMix = 0.58f; pingPong = true; revType = 2; revSize = 0.72f; revMix = 0.38f; eqLow = -1f; eqMid = 2f; eqHigh = 3f }
-                    2 -> { delayMode = 6; delayMs = 520f; feedback = 0.62f; echoMix = 0.65f; pingPong = true; revType = 4; revSize = 0.85f; revMix = 0.45f; eqLow = -2f; eqMid = 1.5f; eqHigh = 2f }
-                    3 -> { delayMode = 5; delayMs = 360f; feedback = 0.50f; echoMix = 0.52f; pingPong = true; revType = 3; revSize = 0.50f; revMix = 0.22f; eqLow = 1f; eqMid = 1.5f; eqHigh = 2f }
-                    4 -> { delayMode = 7; delayMs = 600f; feedback = 0.64f; echoMix = 0.60f; pingPong = true; revType = 3; revSize = 0.65f; revMix = 0.30f; eqLow = -1f; eqMid = 2.5f; eqHigh = 3f }
-                }
-                bpm = (60000f / delayMs).toInt()
-                syncAll(updateKnobs = true)
-                Toast.makeText(this, "Preset Loaded!", Toast.LENGTH_SHORT).show()
-            }
-            .show()
-    }
-
-    // ================= SETTINGS (I/O + NOISE GATE) =================
-    private fun showSettingsDialog() {
-        val box = makeDialogBox()
-        addDialogSlider(box, "INPUT MIC VOLUME", 250, (inGain * 100).toInt(), { "$it%" }) { p ->
-            inGain = (p / 100f).coerceAtLeast(0.1f)
-            syncAll(updateKnobs = false)
-        }
-        addDialogSlider(box, "OUTPUT MASTER VOLUME", 250, (outGain * 100).toInt(), { "$it%" }) { p ->
-            outGain = (p / 100f).coerceAtLeast(0.1f)
-            syncAll(updateKnobs = false)
-        }
-        addDialogSlider(box, "NOISE GATE (0% HISS)", 100, (noiseGate * 1000).toInt(), { if (it == 0) "OFF" else "Level $it" }) { p ->
-            noiseGate = p / 1000f
-            syncAll(updateKnobs = false)
-        }
-
-        box.addView(TextView(this).apply {
-            text = "Tip: YouTube Live ke liye PRISM Live me 'Internal Audio' ON rakhein. Big PA Mixer ke liye '0ms MIXER' chalu rakhein."
-            textSize = 12f
-            setTextColor(Color.parseColor("#90A4AE"))
-            setPadding(0, dp(12), 0, 0)
-        })
-
-        AlertDialog.Builder(this).setTitle("INPUT / OUTPUT & NOISE GATE").setView(box).setPositiveButton("DONE", null).show()
-    }
-
-    private fun makeDialogBox(): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#161922"))
-            setPadding(dp(18), dp(16), dp(18), dp(16))
+            paint.strokeWidth = 5f
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.color = Color.WHITE
+            canvas.drawLine(cx, cy, x2, y2, paint)
         }
     }
 
-    private fun addDialogSlider(parent: LinearLayout, title: String, max: Int, init: Int, fmt: (Int) -> String, onChange: (Int) -> Unit) {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(14), 0, dp(4))
-        }
-        val lbl = TextView(this).apply {
-            text = title
-            textSize = 12f
+    class ModeDialView(context: Context) : View(context) {
+        private var mode = 2
+        var onModeChanged: ((Int) -> Unit)? = null
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#B0BEC5")
+            textSize = 20f
+            textAlign = Paint.Align.CENTER
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val vTxt = TextView(this).apply {
-            text = fmt(init)
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#4FC3F7"))
+        private val labels = arrayOf("50", "200", "800", "3.2", "AN", "TP", "MD", "WM")
+
+        fun setMode(m: Int) {
+            mode = m.coerceIn(0, 7)
+            invalidate()
         }
-        row.addView(lbl); row.addView(vTxt)
-        parent.addView(row)
 
-        val bar = SeekBar(this).apply {
-            this.max = max
-            this.progress = init.coerceIn(0, max)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    vTxt.text = fmt(p)
-                    if (fromUser) onChange(p)
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
-            })
-        }
-        parent.addView(bar)
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        handler.removeCallbacks(meterRunnable)
-        stopEngine()
-    }
-}
-
-// ================= CUSTOM BOSS BLUE ROTARY KNOB =================
-class RotaryKnobView(context: Context) : View(context) {
-    private var value = 0.5f
-    private var lastY = 0f
-    var onValueChanged: ((Float) -> Unit)? = null
-
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0D1015") }
-    private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val capPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#64D2FF") }
-    private val pointerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#11151C")
-        strokeWidth = 7f
-        strokeCap = Paint.Cap.ROUND
-    }
-
-    fun setValue(v: Float) {
-        value = v.coerceIn(0f, 1f)
-        invalidate()
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.action) {
-            MotionEvent.ACTION_DOWN -> {
-                parent?.requestDisallowInterceptTouchEvent(true)
-                lastY = event.y
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val dy = lastY - event.y
-                lastY = event.y
-                value = (value + dy / 200f).coerceIn(0f, 1f)
-                onValueChanged?.invoke(value)
-                invalidate()
-                return true
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                parent?.requestDisallowInterceptTouchEvent(false)
-            }
-        }
-        return super.onTouchEvent(event)
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val cx = width / 2f
-        val cy = height / 2f
-        val r = (minOf(width, height) / 2f) - 4f
-
-        canvas.drawCircle(cx, cy, r, ringPaint)
-        bodyPaint.shader = LinearGradient(
-            cx - r, cy - r, cx + r, cy + r,
-            Color.parseColor("#4FC3F7"), Color.parseColor("#0277BD"), Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, r * 0.86f, bodyPaint)
-        canvas.drawCircle(cx, cy, r * 0.72f, capPaint)
-
-        val angleDeg = -135f + value * 270f
-        val rad = Math.toRadians((angleDeg - 90f).toDouble())
-        canvas.drawLine(
-            cx + (cos(rad) * r * 0.15f).toFloat(),
-            cy + (sin(rad) * r * 0.15f).toFloat(),
-            cx + (cos(rad) * r * 0.74f).toFloat(),
-            cy + (sin(rad) * r * 0.74f).toFloat(),
-            pointerPaint
-        )
-    }
-}
-
-// ================= CUSTOM 8-MODE LABELED BOSS DIAL =================
-class ModeDialView(context: Context) : View(context) {
-    private var mode = 2
-    private var dragAccum = 0f
-    private var lastY = 0f
-    private var moved = false
-    var onModeChanged: ((Int) -> Unit)? = null
-
-    private val shortLabels = arrayOf("50", "200", "800", "3.2s", "ANLG", "TAPE", "MOD", "WARM")
-
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0D1015") }
-    private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val capPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#64D2FF") }
-    private val pointerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#11151C")
-        strokeWidth = 6f
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = 2.5f
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-        typeface = Typeface.DEFAULT_BOLD
-    }
-
-    fun setMode(m: Int) {
-        mode = m.coerceIn(0, 7)
-        invalidate()
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.action) {
-            MotionEvent.ACTION_DOWN -> {
-                parent?.requestDisallowInterceptTouchEvent(true)
-                lastY = event.y
-                dragAccum = 0f
-                moved = false
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val dy = lastY - event.y
-                lastY = event.y
-                dragAccum += dy
-                if (kotlin.math.abs(dragAccum) > 28f) {
-                    moved = true
-                    val step = if (dragAccum > 0) 1 else -1
-                    dragAccum = 0f
-                    val next = (mode + step).coerceIn(0, 7)
-                    if (next != mode) {
-                        mode = next
-                        onModeChanged?.invoke(mode)
-                        invalidate()
-                    }
-                }
-                return true
-            }
-            MotionEvent.ACTION_UP -> {
-                parent?.requestDisallowInterceptTouchEvent(false)
-                if (!moved) {
-                    mode = (mode + 1) % 8
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_MOVE) {
+                parent.requestDisallowInterceptTouchEvent(true)
+                val cx = width / 2f
+                val cy = height / 2f
+                var deg = Math.toDegrees(atan2((event.y - cy).toDouble(), (event.x - cx).toDouble())).toFloat()
+                if (deg < 0) deg += 360f
+                val idx = (((deg + 22.5f) % 360f) / 45f).toInt().coerceIn(0, 7)
+                if (idx != mode) {
+                    mode = idx
                     onModeChanged?.invoke(mode)
                     invalidate()
                 }
                 return true
             }
-            MotionEvent.ACTION_CANCEL -> {
-                parent?.requestDisallowInterceptTouchEvent(false)
-            }
-        }
-        return super.onTouchEvent(event)
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val cx = width / 2f
-        val cy = height / 2f
-        val maxR = minOf(width, height) / 2f
-        val knobR = maxR * 0.56f
-
-        textPaint.textSize = maxR * 0.165f
-
-        // Draw 8 radial ticks + labels around knob
-        for (i in 0 until 8) {
-            val angleDeg = -135f + (i / 7f) * 270f
-            val rad = Math.toRadians((angleDeg - 90f).toDouble())
-            val active = (i == mode)
-
-            tickPaint.color = if (active) Color.parseColor("#4FC3F7") else Color.parseColor("#607D8B")
-            canvas.drawLine(
-                cx + (cos(rad) * (knobR + 3f)).toFloat(),
-                cy + (sin(rad) * (knobR + 3f)).toFloat(),
-                cx + (cos(rad) * (knobR + 8f)).toFloat(),
-                cy + (sin(rad) * (knobR + 8f)).toFloat(),
-                tickPaint
-            )
-
-            textPaint.color = if (active) Color.parseColor("#4FC3F7") else Color.parseColor("#B0BEC5")
-            val lblR = maxR * 0.84f
-            val tx = cx + (cos(rad) * lblR).toFloat()
-            val ty = cy + (sin(rad) * lblR).toFloat() + (textPaint.textSize * 0.35f)
-            canvas.drawText(shortLabels[i], tx, ty, textPaint)
+            return super.onTouchEvent(event)
         }
 
-        // Draw Blue Knob
-        canvas.drawCircle(cx, cy, knobR, ringPaint)
-        bodyPaint.shader = LinearGradient(
-            cx - knobR, cy - knobR, cx + knobR, cy + knobR,
-            Color.parseColor("#4FC3F7"), Color.parseColor("#0277BD"), Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, knobR * 0.86f, bodyPaint)
-        canvas.drawCircle(cx, cy, knobR * 0.72f, capPaint)
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = (minOf(width, height) / 2f) - 24f
 
-        val curAngle = -135f + (mode / 7f) * 270f
-        val curRad = Math.toRadians((curAngle - 90f).toDouble())
-        canvas.drawLine(
-            cx + (cos(curRad) * knobR * 0.15f).toFloat(),
-            cy + (sin(curRad) * knobR * 0.15f).toFloat(),
-            cx + (cos(curRad) * knobR * 0.74f).toFloat(),
-            cy + (sin(curRad) * knobR * 0.74f).toFloat(),
-            pointerPaint
-        )
-    }
-}
-
-// ================= CUSTOM LIVE LED LEVEL METER =================
-class LedMeterView(context: Context) : View(context) {
-    private var level = 0f
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    fun setLevel(v: Float) {
-        val target = (v * 1.4f).coerceIn(0f, 1f)
-        level = if (target > level) target else level * 0.82f
-        invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val bars = 10
-        val gap = 4f
-        val bw = (width - gap * (bars - 1)) / bars
-        val activeCount = (level * bars).toInt()
-
-        for (i in 0 until bars) {
-            paint.color = when {
-                i >= activeCount -> Color.parseColor("#2A2E38")
-                i >= 8 -> Color.parseColor("#FF1744")
-                i >= 6 -> Color.parseColor("#FFD600")
-                else -> Color.parseColor("#00E676")
+            for (i in 0..7) {
+                val rad = Math.toRadians((i * 45.0))
+                val tx = cx + ((r + 16f) * cos(rad)).toFloat()
+                val ty = cy + ((r + 16f) * sin(rad)).toFloat() + 6f
+                textPaint.color = if (i == mode) Color.parseColor("#00E5FF") else Color.parseColor("#78909C")
+                canvas.drawText(labels[i], tx, ty, textPaint)
             }
-            val left = i * (bw + gap)
-            canvas.drawRoundRect(left, 2f, left + bw, height - 2f, 3f, 3f, paint)
+
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#0D131D")
+            canvas.drawCircle(cx, cy, r, paint)
+
+            paint.color = Color.parseColor("#1976D2")
+            canvas.drawCircle(cx, cy, r * 0.78f, paint)
+
+            val rad = Math.toRadians((mode * 45.0))
+            val x2 = cx + (r * 0.65f * cos(rad)).toFloat()
+            val y2 = cy + (r * 0.65f * sin(rad)).toFloat()
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 5f
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.color = Color.parseColor("#00E5FF")
+            canvas.drawLine(cx, cy, x2, y2, paint)
         }
     }
 }
