@@ -380,213 +380,441 @@ private:
 
 class DigitalDelayEngine : public oboe::AudioStreamCallback {
 public:
-    bool start() {
-        if (running.load()) return true;
-
-        size_t maxDelaySamples = static_cast<size_t>(kSampleRate * 3.5f) + 64;
-        bufL.assign(maxDelaySamples, 0.0f);
-        bufR.assign(maxDelaySamples, 0.0f);
-        writeIdx = 0;
-        modPhase = 0.0f;
-        tapeLpL = tapeLpR = 0.0f;
-        gateEnv = 0.0f;
-        inPeak.store(0.0f);
-        outPeak.store(0.0f);
-
-        reverb.init(kSampleRate);
-        updateFilters();
-
-        oboe::AudioStreamBuilder inBuilder;
-        inBuilder.setDirection(oboe::Direction::Input)
-            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-            ->setSharingMode(oboe::SharingMode::Exclusive)
-            ->setInputPreset(oboe::InputPreset::VoiceRecognition)
-            ->setChannelCount(oboe::ChannelCount::Mono)
-            ->setSampleRate(kSampleRate)
-            ->setFormat(oboe::AudioFormat::Float)
-            ->setDataCallback(this);
-
-        oboe::Result rIn = inBuilder.openStream(inStream);
-        if (rIn != oboe::Result::OK) {
-            inBuilder.setSharingMode(oboe::SharingMode::Shared)
-                ->setInputPreset(oboe::InputPreset::Camcorder);
-            rIn = inBuilder.openStream(inStream);
-            if (rIn != oboe::Result::OK) return false;
-        }
-
-        int32_t actualSr = inStream->getSampleRate();
-        if (actualSr > 0 && actualSr != kSampleRate) {
-            reverb.init(actualSr);
-            updateFiltersWithRate(actualSr);
-        }
-
-        int32_t burstFrames = inStream->getFramesPerBurst();
-        if (burstFrames <= 0) burstFrames = 128;
-
-        oboe::AudioStreamBuilder outBuilder;
-        outBuilder.setDirection(oboe::Direction::Output)
-            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-            ->setSharingMode(oboe::SharingMode::Exclusive)
-            ->setUsage(oboe::Usage::Media)
-            ->setContentType(oboe::ContentType::Music)
-            ->setChannelCount(kChannelCount)
-            ->setSampleRate(actualSr > 0 ? actualSr : kSampleRate)
-            ->setFramesPerCallback(burstFrames)
-            ->setFormat(oboe::AudioFormat::Float);
-
-        oboe::Result rOut = outBuilder.openStream(outStream);
-        if (rOut != oboe::Result::OK) {
-            outBuilder.setSharingMode(oboe::SharingMode::Shared);
-            rOut = outBuilder.openStream(outStream);
-            if (rOut != oboe::Result::OK) {
-                inStream->close();
-                inStream.reset();
-                return false;
-            }
-        }
-
-        int32_t outBurst = outStream->getFramesPerBurst();
-        if (outBurst > 0) {
-            outStream->setBufferSizeInFrames(outBurst);
-        }
-
-        if (outStream->start() != oboe::Result::OK) {
-            cleanupStreams();
-            return false;
-        }
-        if (inStream->start() != oboe::Result::OK) {
-            cleanupStreams();
-            return false;
-        }
-
-        running.store(true);
-        return true;
-    }
-
-    void stop() {
-        recorder.stop();
-        if (!running.exchange(false)) return;
-        cleanupStreams();
-    }
-
-    void setDelayParams(float ms, float fb, float mix, int mode, bool pp, bool hold, bool bypass) {
-        delayMs.store(std::clamp(ms, 10.0f, 3200.0f));
-        feedback.store(std::clamp(fb, 0.0f, 0.94f));
-        echoMix.store(std::clamp(mix, 0.0f, 1.0f));
-        delayMode.store(std::clamp(mode, 0, 7));
-        pingPong.store(pp);
-        holdLoop.store(hold);
-        bypassed.store(bypass);
-    }
-
-    void setReverbParams(int type, float size, float mix) {
-        revType.store(type);
-        revSize.store(size);
-        revMix.store(mix);
-        reverb.updateParams(type, size, mix);
-    }
-
-    void setEqParams(float lowDb, float midDb, float highDb) {
-        eqLowDb.store(std::clamp(lowDb, -15.0f, 15.0f));
-        eqMidDb.store(std::clamp(midDb, -15.0f, 15.0f));
-        eqHighDb.store(std::clamp(highDb, -15.0f, 15.0f));
-        eqDirty.store(true);
-    }
-
-    void setIoParams(float inG, float outG, float gate, bool wet) {
-        inGain.store(std::clamp(inG, 0.0f, 4.0f));
-        outGain.store(std::clamp(outG, 0.0f, 4.0f));
-        noiseGate.store(std::clamp(gate, 0.0f, 0.25f));
-        wetOnly.store(wet);
-    }
-
+    bool start();
+    void stop();
+    void setDelayParams(float ms, float fb, float mix, int mode, bool pp, bool hold, bool bypass);
+    void setReverbParams(int type, float size, float mix);
+    void setEqParams(float lowDb, float midDb, float highDb);
+    void setIoParams(float inG, float outG, float gate, bool wet);
     float getInPeak() const { return inPeak.load(); }
     float getOutPeak() const { return outPeak.load(); }
+    bool startRecording(const std::string &path);
+    void stopRecording();
+    oboe::DataCallbackResult onAudioReady(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) override;
 
-    bool startRecording(const std::string &path) {
-        int sr = outStream ? outStream->getSampleRate() : kSampleRate;
-        if (sr <= 0) sr = kSampleRate;
-        return recorder.start(path, sr, kChannelCount);
+private:
+    inline float readInterpolated(const std::vector<float> &buf, float delaySamples) const {
+        size_t n = buf.size();
+        float readPos = static_cast<float>(writeIdx) - delaySamples;
+        while (readPos < 0.0f) readPos += static_cast<float>(n);
+        while (readPos >= static_cast<float>(n)) readPos -= static_cast<float>(n);
+
+        size_t idx0 = static_cast<size_t>(readPos) % n;
+        size_t idx1 = (idx0 + 1) % n;
+        float frac = readPos - std::floor(readPos);
+        return buf[idx0] * (1.0f - frac) + buf[idx1] * frac;
     }
 
-    void stopRecording() {
-        recorder.stop();
+    void updateFilters() {
+        updateFiltersWithRate(kSampleRate);
     }
 
-    oboe::DataCallbackResult onAudioReady(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) override {
-        if (audioStream != inStream.get() || !running.load() || !outStream) {
-            return oboe::DataCallbackResult::Stop;
+    void updateFiltersWithRate(int sampleRate) {
+        float srF = static_cast<float>(sampleRate);
+        eqLowL.setLowShelf(srF, 130.0f, eqLowDb.load());
+        eqMidL.setPeakingEQ(srF, 1150.0f, 1.2f, eqMidDb.load());
+        eqHighL.setHighShelf(srF, 4800.0f, eqHighDb.load());
+    }
+
+    void cleanupStreams() {
+        if (inStream) {
+            inStream->requestStop();
+            inStream->close();
+            inStream.reset();
+        }
+        if (outStream) {
+            outStream->requestStop();
+            outStream->close();
+            outStream.reset();
+        }
+    }
+
+    std::shared_ptr<oboe::AudioStream> inStream;
+    std::shared_ptr<oboe::AudioStream> outStream;
+
+    std::vector<float> bufL;
+    std::vector<float> bufR;
+    std::vector<float> outScratch;
+    size_t writeIdx = 0;
+    float modPhase = 0.0f;
+    float tapeLpL = 0.0f;
+    float tapeLpR = 0.0f;
+    float gateEnv = 0.0f;
+
+    BiquadFilter eqLowL;
+    BiquadFilter eqMidL;
+    BiquadFilter eqHighL;
+    std::atomic<bool> eqDirty{true};
+
+    ProReverb reverb;
+    AsyncWavRecorder recorder;
+
+    std::atomic<bool> running{false};
+    std::atomic<float> delayMs{380.0f};
+    std::atomic<float> feedback{0.48f};
+    std::atomic<float> echoMix{0.55f};
+    std::atomic<int> delayMode{2};
+    std::atomic<bool> pingPong{true};
+    std::atomic<bool> holdLoop{false};
+    std::atomic<bool> bypassed{false};
+    std::atomic<bool> wetOnly{false};
+
+    std::atomic<int> revType{2};
+    std::atomic<float> revSize{0.55f};
+    std::atomic<float> revMix{0.25f};
+
+    std::atomic<float> eqLowDb{0.0f};
+    std::atomic<float> eqMidDb{1.5f};
+    std::atomic<float> eqHighDb{2.0f};
+
+    std::atomic<float> inGain{1.2f};
+    std::atomic<float> outGain{1.4f};
+    std::atomic<float> noiseGate{0.012f};
+
+    std::atomic<float> inPeak{0.0f};
+    std::atomic<float> outPeak{0.0f};
+};
+
+bool DigitalDelayEngine::start() {
+    if (running.load()) return true;
+
+    size_t maxDelaySamples = static_cast<size_t>(kSampleRate * 3.5f) + 64;
+    bufL.assign(maxDelaySamples, 0.0f);
+    bufR.assign(maxDelaySamples, 0.0f);
+    writeIdx = 0;
+    modPhase = 0.0f;
+    tapeLpL = tapeLpR = 0.0f;
+    gateEnv = 0.0f;
+    inPeak.store(0.0f);
+    outPeak.store(0.0f);
+
+    reverb.init(kSampleRate);
+    updateFilters();
+
+    oboe::AudioStreamBuilder inBuilder;
+    inBuilder.setAudioApi(oboe::AudioApi::AAudio)
+        ->setDirection(oboe::Direction::Input)
+        ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+        ->setSharingMode(oboe::SharingMode::Exclusive)
+        ->setInputPreset(oboe::InputPreset::VoiceRecognition)
+        ->setChannelCount(oboe::ChannelCount::Mono)
+        ->setSampleRate(kSampleRate)
+        ->setFormat(oboe::AudioFormat::Float)
+        ->setDataCallback(this);
+
+    oboe::Result rIn = inBuilder.openStream(inStream);
+    if (rIn != oboe::Result::OK) {
+        inBuilder.setAudioApi(oboe::AudioApi::Unspecified)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setInputPreset(oboe::InputPreset::Camcorder);
+        rIn = inBuilder.openStream(inStream);
+        if (rIn != oboe::Result::OK) return false;
+    }
+
+    int32_t actualSr = inStream->getSampleRate();
+    if (actualSr > 0 && actualSr != kSampleRate) {
+        reverb.init(actualSr);
+        updateFiltersWithRate(actualSr);
+    }
+
+    int32_t burstFrames = inStream->getFramesPerBurst();
+    if (burstFrames <= 0) burstFrames = 128;
+
+    oboe::AudioStreamBuilder outBuilder;
+    outBuilder.setAudioApi(inStream->getAudioApi())
+        ->setDirection(oboe::Direction::Output)
+        ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+        ->setSharingMode(oboe::SharingMode::Exclusive)
+        ->setUsage(oboe::Usage::Media)
+        ->setContentType(oboe::ContentType::Music)
+        ->setChannelCount(kChannelCount)
+        ->setSampleRate(actualSr > 0 ? actualSr : kSampleRate)
+        ->setFramesPerCallback(burstFrames)
+        ->setFormat(oboe::AudioFormat::Float);
+
+    oboe::Result rOut = outBuilder.openStream(outStream);
+    if (rOut != oboe::Result::OK) {
+        outBuilder.setSharingMode(oboe::SharingMode::Shared);
+        rOut = outBuilder.openStream(outStream);
+        if (rOut != oboe::Result::OK) {
+            inStream->close();
+            inStream.reset();
+            return false;
+        }
+    }
+
+    int32_t outBurst = outStream->getFramesPerBurst();
+    if (outBurst > 0) {
+        outStream->setBufferSizeInFrames(outBurst);
+    }
+
+    if (outStream->start() != oboe::Result::OK) {
+        cleanupStreams();
+        return false;
+    }
+    if (inStream->start() != oboe::Result::OK) {
+        cleanupStreams();
+        return false;
+    }
+
+    running.store(true);
+    return true;
+}
+
+void DigitalDelayEngine::stop() {
+    recorder.stop();
+    if (!running.exchange(false)) return;
+    cleanupStreams();
+}
+
+void DigitalDelayEngine::setDelayParams(float ms, float fb, float mix, int mode, bool pp, bool hold, bool bypass) {
+    delayMs.store(std::clamp(ms, 10.0f, 3200.0f));
+    feedback.store(std::clamp(fb, 0.0f, 0.94f));
+    echoMix.store(std::clamp(mix, 0.0f, 1.0f));
+    delayMode.store(std::clamp(mode, 0, 7));
+    pingPong.store(pp);
+    holdLoop.store(hold);
+    bypassed.store(bypass);
+}
+
+void DigitalDelayEngine::setReverbParams(int type, float size, float mix) {
+    revType.store(type);
+    revSize.store(size);
+    revMix.store(mix);
+    reverb.updateParams(type, size, mix);
+}
+
+void DigitalDelayEngine::setEqParams(float lowDb, float midDb, float highDb) {
+    eqLowDb.store(std::clamp(lowDb, -15.0f, 15.0f));
+    eqMidDb.store(std::clamp(midDb, -15.0f, 15.0f));
+    eqHighDb.store(std::clamp(highDb, -15.0f, 15.0f));
+    eqDirty.store(true);
+}
+
+void DigitalDelayEngine::setIoParams(float inG, float outG, float gate, bool wet) {
+    inGain.store(std::clamp(inG, 0.0f, 4.0f));
+    outGain.store(std::clamp(outG, 0.0f, 4.0f));
+    noiseGate.store(std::clamp(gate, 0.0f, 0.25f));
+    wetOnly.store(wet);
+}
+
+bool DigitalDelayEngine::startRecording(const std::string &path) {
+    int sr = outStream ? outStream->getSampleRate() : kSampleRate;
+    if (sr <= 0) sr = kSampleRate;
+    return recorder.start(path, sr, kChannelCount);
+}
+
+void DigitalDelayEngine::stopRecording() {
+    recorder.stop();
+}
+
+oboe::DataCallbackResult DigitalDelayEngine::onAudioReady(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) {
+    if (audioStream != inStream.get() || !running.load() || !outStream) {
+        return oboe::DataCallbackResult::Stop;
+    }
+
+    int32_t sr = outStream->getSampleRate();
+    if (sr <= 0) sr = kSampleRate;
+
+    if (eqDirty.exchange(false)) {
+        updateFiltersWithRate(sr);
+    }
+
+    const float *inSamples = static_cast<const float *>(audioData);
+    float gIn = inGain.load();
+    float gOut = outGain.load();
+    float gateThresh = noiseGate.load();
+    float ms = delayMs.load();
+    float fb = feedback.load();
+    float mix = echoMix.load();
+    int mode = delayMode.load();
+    bool pp = pingPong.load();
+    bool hold = holdLoop.load();
+    bool isBypass = bypassed.load();
+    bool isWetOnly = wetOnly.load();
+
+    size_t bufLen = bufL.size();
+    if (bufLen < 64) return oboe::DataCallbackResult::Continue;
+
+    float maxPeakIn = 0.0f;
+    float maxPeakOut = 0.0f;
+
+    if (outScratch.size() < static_cast<size_t>(numFrames * kChannelCount)) {
+        outScratch.resize(static_cast<size_t>(numFrames * kChannelCount));
+    }
+
+    for (int i = 0; i < numFrames; ++i) {
+        float raw = inSamples[i] * gIn;
+        float absRaw = std::fabs(raw);
+        if (absRaw > maxPeakIn) maxPeakIn = absRaw;
+
+        float targetGate = (gateThresh <= 0.0001f || absRaw >= gateThresh) ? 1.0f : 0.0f;
+        float gateCoeff = (targetGate > gateEnv) ? 0.15f : 0.005f;
+        gateEnv += (targetGate - gateEnv) * gateCoeff;
+        float clean = raw * gateEnv;
+
+        clean = eqLowL.process(clean);
+        clean = eqMidL.process(clean);
+        clean = eqHighL.process(clean);
+
+        float liveL = isWetOnly ? 0.0f : clean;
+        float liveR = isWetOnly ? 0.0f : clean;
+
+        float echoOutL = 0.0f;
+        float echoOutR = 0.0f;
+
+        if (!isBypass) {
+            float effectiveMs = ms;
+            switch (mode) {
+                case 0: effectiveMs = std::clamp(ms, 10.0f, 50.0f); break;
+                case 1: effectiveMs = std::clamp(ms, 50.0f, 200.0f); break;
+                case 2: effectiveMs = std::clamp(ms, 200.0f, 800.0f); break;
+                case 3: effectiveMs = std::clamp(ms, 800.0f, 3200.0f); break;
+                default:
+                    effectiveMs = std::clamp(ms, 30.0f, 2000.0f);
+                    break;
+            }
+
+            float modOffset = 0.0f;
+            if (mode == 5) {
+                modPhase += 2.0f * kPi * 1.4f / static_cast<float>(sr);
+                if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
+                modOffset = std::sin(modPhase) * 1.8f;
+            } else if (mode == 6) {
+                modPhase += 2.0f * kPi * 2.6f / static_cast<float>(sr);
+                if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
+                modOffset = std::sin(modPhase) * 4.5f;
+            }
+
+            float delaySamplesF = ((effectiveMs + modOffset) * 0.001f) * static_cast<float>(sr);
+            delaySamplesF = std::clamp(delaySamplesF, 16.0f, static_cast<float>(bufLen - 4));
+
+            float echoL = readInterpolated(bufL, delaySamplesF);
+            float echoR = readInterpolated(bufR, pp ? delaySamplesF * 1.035f : delaySamplesF);
+
+            if (mode == 4 || mode == 7) {
+                echoL = std::tanh(echoL * 1.25f);
+                echoR = std::tanh(echoR * 1.25f);
+            }
+
+            float effFb = hold ? std::max(fb, 0.88f) : fb;
+            float feedInL = hold ? 0.0f : clean;
+            float feedInR = hold ? 0.0f : clean;
+
+            float nextL, nextR;
+            if (pp) {
+                nextL = feedInL + echoR * effFb;
+                nextR = feedInR * 0.5f + echoL * effFb;
+            } else {
+                nextL = feedInL + echoL * effFb;
+                nextR = feedInR + echoR * effFb;
+            }
+
+            if (mode == 4 || mode == 5 || mode == 7) {
+                float lpAlpha = (mode == 5) ? 0.24f : 0.34f;
+                tapeLpL += lpAlpha * (nextL - tapeLpL);
+                tapeLpR += lpAlpha * (nextR - tapeLpR);
+                nextL = tapeLpL;
+                nextR = tapeLpR;
+            }
+
+            bufL[writeIdx] = std::clamp(nextL, -1.5f, 1.5f);
+            bufR[writeIdx] = std::clamp(nextR, -1.5f, 1.5f);
+            writeIdx = (writeIdx + 1) % bufLen;
+
+            echoOutL = echoL * mix * 1.35f;
+            echoOutR = echoR * mix * 1.35f;
         }
 
-        int32_t sr = outStream->getSampleRate();
-        if (sr <= 0) sr = kSampleRate;
+        float combinedL = liveL + echoOutL;
+        float combinedR = liveR + echoOutR;
 
-        if (eqDirty.exchange(false)) {
-            updateFiltersWithRate(sr);
-        }
+        float revL = combinedL;
+        float revR = combinedR;
+        reverb.processStereo(combinedL, combinedR, revL, revR);
 
-        const float *inSamples = static_cast<const float *>(audioData);
-        float gIn = inGain.load();
-        float gOut = outGain.load();
-        float gateThresh = noiseGate.load();
-        float ms = delayMs.load();
-        float fb = feedback.load();
-        float mix = echoMix.load();
-        int mode = delayMode.load();
-        bool pp = pingPong.load();
-        bool hold = holdLoop.load();
-        bool isBypass = bypassed.load();
-        bool isWetOnly = wetOnly.load();
+        float finalL = std::tanh(revL * gOut);
+        float finalR = std::tanh(revR * gOut);
 
-        size_t bufLen = bufL.size();
-        if (bufLen < 64) return oboe::DataCallbackResult::Continue;
+        float peakFrame = std::max(std::fabs(finalL), std::fabs(finalR));
+        if (peakFrame > maxPeakOut) maxPeakOut = peakFrame;
 
-        float maxPeakIn = 0.0f;
-        float maxPeakOut = 0.0f;
+        outScratch[i * 2] = finalL;
+        outScratch[i * 2 + 1] = finalR;
+    }
 
-        if (outScratch.size() < static_cast<size_t>(numFrames * kChannelCount)) {
-            outScratch.resize(static_cast<size_t>(numFrames * kChannelCount));
-        }
+    recorder.pushSamples(outScratch.data(), numFrames);
 
-        for (int i = 0; i < numFrames; ++i) {
-            float raw = inSamples[i] * gIn;
-            float absRaw = std::fabs(raw);
-            if (absRaw > maxPeakIn) maxPeakIn = absRaw;
+    int32_t framesWritten = 0;
+    while (framesWritten < numFrames) {
+        auto res = outStream->write(
+            outScratch.data() + framesWritten * 2,
+            numFrames - framesWritten,
+            0
+        );
+        if (!res || res.value() <= 0) break;
+        framesWritten += res.value();
+    }
 
-            float targetGate = (gateThresh <= 0.0001f || absRaw >= gateThresh) ? 1.0f : 0.0f;
-            float gateCoeff = (targetGate > gateEnv) ? 0.15f : 0.005f;
-            gateEnv += (targetGate - gateEnv) * gateCoeff;
-            float clean = raw * gateEnv;
+    inPeak.store(std::clamp(maxPeakIn, 0.0f, 1.0f));
+    outPeak.store(std::clamp(maxPeakOut, 0.0f, 1.0f));
+    return oboe::DataCallbackResult::Continue;
+}
 
-            clean = eqLowL.process(clean);
-            clean = eqMidL.process(clean);
-            clean = eqHighL.process(clean);
+DigitalDelayEngine gEngine;
 
-            float liveL = isWetOnly ? 0.0f : clean;
-            float liveR = isWetOnly ? 0.0f : clean;
+} // namespace
 
-            float echoOutL = 0.0f;
-            float echoOutR = 0.0f;
+extern "C" {
 
-            if (!isBypass) {
-                float effectiveMs = ms;
-                switch (mode) {
-                    case 0: effectiveMs = std::clamp(ms, 10.0f, 50.0f); break;
-                    case 1: effectiveMs = std::clamp(ms, 50.0f, 200.0f); break;
-                    case 2: effectiveMs = std::clamp(ms, 200.0f, 800.0f); break;
-                    case 3: effectiveMs = std::clamp(ms, 800.0f, 3200.0f); break;
-                    default:
-                        effectiveMs = std::clamp(ms, 30.0f, 2000.0f);
-                        break;
-                }
+JNIEXPORT jboolean JNICALL Java_com_qadri_ddm_MainActivity_startEngine(JNIEnv *, jobject) {
+    return gEngine.start() ? JNI_TRUE : JNI_FALSE;
+}
 
-                float modOffset = 0.0f;
-                if (mode == 5) {
-                    modPhase += 2.0f * kPi * 1.4f / static_cast<float>(sr);
-                    if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
-                    modOffset = std::sin(modPhase) * 1.8f;
-                } else if (mode == 6) {
-                    modPhase += 2.0f * kPi * 2.6f / static_cast<float>(sr);
-                    if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
-                    modOffset = std::sin(modPhase) * 4.5f;
-     
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_stopEngine(JNIEnv *, jobject) {
+    gEngine.stop();
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setDelayParams(
+        JNIEnv *, jobject, jfloat delayMs, jfloat feedback, jfloat mix,
+        jint mode, jboolean pingPong, jboolean hold, jboolean bypass) {
+    gEngine.setDelayParams(
+        delayMs, feedback, mix, mode,
+        pingPong == JNI_TRUE, hold == JNI_TRUE, bypass == JNI_TRUE
+    );
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setReverbParams(
+        JNIEnv *, jobject, jint type, jfloat size, jfloat mix) {
+    gEngine.setReverbParams(type, size, mix);
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setEqParams(
+        JNIEnv *, jobject, jfloat lowDb, jfloat midDb, jfloat highDb) {
+    gEngine.setEqParams(lowDb, midDb, highDb);
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setIoParams(
+        JNIEnv *, jobject, jfloat inGain, jfloat outGain, jfloat noiseGate, jboolean wetOnly) {
+    gEngine.setIoParams(inGain, outGain, noiseGate, wetOnly == JNI_TRUE);
+}
+
+JNIEXPORT jfloatArray JNICALL Java_com_qadri_ddm_MainActivity_getLevels(JNIEnv *env, jobject) {
+    jfloatArray arr = env->NewFloatArray(2);
+    float vals[2] = { gEngine.getInPeak(), gEngine.getOutPeak() };
+    env->SetFloatArrayRegion(arr, 0, 2, vals);
+    return arr;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_qadri_ddm_MainActivity_startRecording(JNIEnv *env, jobject, jstring jpath) {
+    const char *cpath = env->GetStringUTFChars(jpath, nullptr);
+    std::string path(cpath ? cpath : "");
+    env->ReleaseStringUTFChars(jpath, cpath);
+    return gEngine.startRecording(path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_stopRecording(JNIEnv *, jobject) {
+    gEngine.stopRecording();
+}
+
+}
