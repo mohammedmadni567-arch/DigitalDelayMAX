@@ -452,6 +452,62 @@ private:
         outCb.reset();
     }
 
+    bool openInputWithFallback() {
+        oboe::AudioStreamBuilder b1;
+        b1.setDirection(oboe::Direction::Input)
+            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setInputPreset(oboe::InputPreset::VoiceRecognition)
+            ->setChannelCount(oboe::ChannelCount::Mono)
+            ->setSampleRate(kSampleRate)
+            ->setFormat(oboe::AudioFormat::Float)
+            ->setDataCallback(inCb.get());
+        if (b1.openStream(inStream) == oboe::Result::OK && inStream) return true;
+
+        oboe::AudioStreamBuilder b2;
+        b2.setDirection(oboe::Direction::Input)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setInputPreset(oboe::InputPreset::Camcorder)
+            ->setChannelCount(oboe::ChannelCount::Mono)
+            ->setFormat(oboe::AudioFormat::Float)
+            ->setDataCallback(inCb.get());
+        if (b2.openStream(inStream) == oboe::Result::OK && inStream) return true;
+
+        oboe::AudioStreamBuilder b3;
+        b3.setDirection(oboe::Direction::Input)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setDataCallback(inCb.get());
+        return (b3.openStream(inStream) == oboe::Result::OK && inStream);
+    }
+
+    bool openOutputWithFallback(int32_t sampleRate) {
+        oboe::AudioStreamBuilder b1;
+        b1.setDirection(oboe::Direction::Output)
+            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setUsage(oboe::Usage::Media)
+            ->setContentType(oboe::ContentType::Music)
+            ->setChannelCount(kChannelCount)
+            ->setSampleRate(sampleRate)
+            ->setFormat(oboe::AudioFormat::Float)
+            ->setDataCallback(outCb.get());
+        if (b1.openStream(outStream) == oboe::Result::OK && outStream) return true;
+
+        oboe::AudioStreamBuilder b2;
+        b2.setDirection(oboe::Direction::Output)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setChannelCount(kChannelCount)
+            ->setFormat(oboe::AudioFormat::Float)
+            ->setDataCallback(outCb.get());
+        if (b2.openStream(outStream) == oboe::Result::OK && outStream) return true;
+
+        oboe::AudioStreamBuilder b3;
+        b3.setDirection(oboe::Direction::Output)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setDataCallback(outCb.get());
+        return (b3.openStream(outStream) == oboe::Result::OK && outStream);
+    }
+
     std::unique_ptr<InputCallback> inCb;
     std::unique_ptr<OutputCallback> outCb;
     std::shared_ptr<oboe::AudioStream> inStream;
@@ -536,32 +592,15 @@ bool DigitalDelayEngine::start() {
     inCb = std::make_unique<InputCallback>(*this);
     outCb = std::make_unique<OutputCallback>(*this);
 
-    oboe::AudioStreamBuilder inBuilder;
-    inBuilder.setDirection(oboe::Direction::Input)
-        ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-        ->setSharingMode(oboe::SharingMode::Shared)
-        ->setInputPreset(oboe::InputPreset::VoiceRecognition)
-        ->setChannelCount(oboe::ChannelCount::Mono)
-        ->setSampleRate(kSampleRate)
-        ->setFormat(oboe::AudioFormat::Float)
-        ->setDataCallback(inCb.get());
-
-    oboe::Result rIn = inBuilder.openStream(inStream);
-    if (rIn != oboe::Result::OK) {
-        inBuilder.setInputPreset(oboe::InputPreset::Camcorder);
-        rIn = inBuilder.openStream(inStream);
-        if (rIn != oboe::Result::OK) {
-            cleanupStreams();
-            return false;
-        }
+    if (!openInputWithFallback()) {
+        cleanupStreams();
+        return false;
     }
 
     int32_t actualSr = inStream->getSampleRate();
     if (actualSr <= 0) actualSr = kSampleRate;
-    if (actualSr != kSampleRate) {
-        reverb.init(actualSr);
-        updateFiltersWithRate(actualSr);
-    }
+    reverb.init(actualSr);
+    updateFiltersWithRate(actualSr);
 
     int32_t burstFrames = inStream->getFramesPerBurst();
     if (burstFrames <= 0) burstFrames = 192;
@@ -569,19 +608,7 @@ bool DigitalDelayEngine::start() {
     size_t prefill = std::min<size_t>(static_cast<size_t>(burstFrames) * 3, kOutRingFrames / 4);
     ringWrite.store(prefill, std::memory_order_release);
 
-    oboe::AudioStreamBuilder outBuilder;
-    outBuilder.setDirection(oboe::Direction::Output)
-        ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-        ->setSharingMode(oboe::SharingMode::Shared)
-        ->setUsage(oboe::Usage::Media)
-        ->setContentType(oboe::ContentType::Music)
-        ->setChannelCount(kChannelCount)
-        ->setSampleRate(actualSr)
-        ->setFormat(oboe::AudioFormat::Float)
-        ->setDataCallback(outCb.get());
-
-    oboe::Result rOut = outBuilder.openStream(outStream);
-    if (rOut != oboe::Result::OK) {
+    if (!openOutputWithFallback(actualSr)) {
         cleanupStreams();
         return false;
     }
@@ -698,8 +725,11 @@ oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *aud
     float maxPeakOut = 0.0f;
     float liftScale = 1.0f + boost * 0.35f;
 
+    int32_t inCh = audioStream->getChannelCount();
+    if (inCh <= 0) inCh = 1;
+
     for (int i = 0; i < numFrames; ++i) {
-        float raw = inSamples[i] * gIn * liftScale;
+        float raw = inSamples[i * inCh] * gIn * liftScale;
         float absRaw = std::fabs(raw);
         if (absRaw > maxPeakIn) maxPeakIn = absRaw;
 
@@ -816,11 +846,13 @@ oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *aud
     return oboe::DataCallbackResult::Continue;
 }
 
-oboe::DataCallbackResult DigitalDelayEngine::processOutput(oboe::AudioStream *, void *audioData, int32_t numFrames) {
+oboe::DataCallbackResult DigitalDelayEngine::processOutput(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) {
     float *outSamples = static_cast<float *>(audioData);
+    int32_t outCh = audioStream ? audioStream->getChannelCount() : kChannelCount;
+    if (outCh <= 0) outCh = kChannelCount;
 
     if (!running.load(std::memory_order_acquire)) {
-        std::fill(outSamples, outSamples + numFrames * kChannelCount, 0.0f);
+        std::fill(outSamples, outSamples + numFrames * outCh, 0.0f);
         return oboe::DataCallbackResult::Stop;
     }
 
@@ -836,8 +868,9 @@ oboe::DataCallbackResult DigitalDelayEngine::processOutput(oboe::AudioStream *, 
             lastSampleL *= 0.85f;
             lastSampleR *= 0.85f;
         }
-        outSamples[i * 2] = lastSampleL;
-        outSamples[i * 2 + 1] = lastSampleR;
+        for (int c = 0; c < outCh; ++c) {
+            outSamples[i * outCh + c] = (c % 2 == 0) ? lastSampleL : lastSampleR;
+        }
     }
 
     ringRead.store(r, std::memory_order_release);
