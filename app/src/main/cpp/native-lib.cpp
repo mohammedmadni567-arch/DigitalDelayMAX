@@ -1,3 +1,73 @@
+#include <jni.h>
+#include <oboe/Oboe.h>
+#include <cmath>
+#include <vector>
+#include <atomic>
+#include <algorithm>
+#include <memory>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
+
+namespace {
+
+constexpr int32_t kSampleRate = 48000;
+constexpr int32_t kChannelCount = 2;
+constexpr float kPi = 3.14159265358979323846f;
+constexpr size_t kRecordRingSamples = 48000 * 2 * 4;
+constexpr size_t kOutRingFrames = 8192;
+
+struct BiquadFilter {
+    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
+    float a1 = 0.0f, a2 = 0.0f;
+    float z1 = 0.0f, z2 = 0.0f;
+
+    void reset() {
+        z1 = z2 = 0.0f;
+    }
+
+    void setPeakingEQ(float sampleRate, float freq, float q, float gainDb) {
+        float A = std::pow(10.0f, gainDb / 40.0f);
+        float omega = 2.0f * kPi * freq / sampleRate;
+        float sn = std::sin(omega);
+        float cs = std::cos(omega);
+        float alpha = sn / (2.0f * q);
+
+        float invA = 1.0f / A;
+        float a0 = 1.0f + alpha * invA;
+        b0 = (1.0f + alpha * A) / a0;
+        b1 = (-2.0f * cs) / a0;
+        b2 = (1.0f - alpha * A) / a0;
+        a1 = (-2.0f * cs) / a0;
+        a2 = (1.0f - alpha * invA) / a0;
+    }
+
+    void setLowShelf(float sampleRate, float freq, float gainDb) {
+        float A = std::pow(10.0f, gainDb / 40.0f);
+        float omega = 2.0f * kPi * freq / sampleRate;
+        float sn = std::sin(omega);
+        float cs = std::cos(omega);
+        float beta = std::sqrt(A) / 0.707f;
+
+        float a0 = (A + 1.0f) + (A - 1.0f) * cs + beta * sn;
+        b0 = (A * ((A + 1.0f) - (A - 1.0f) * cs + beta * sn)) / a0;
+        b1 = (2.0f * A * ((A - 1.0f) - (A + 1.0f) * cs)) / a0;
+        b2 = (A * ((A + 1.0f) - (A - 1.0f) * cs - beta * sn)) / a0;
+        a1 = (-2.0f * ((A - 1.0f) + (A + 1.0f) * cs)) / a0;
+        a2 = ((A + 1.0f) + (A - 1.0f) * cs - beta * sn) / a0;
+    }
+
+    void setHighShelf(float sampleRate, float freq, float gainDb) {
+        float A = std::pow(10.0f, gainDb / 40.0f);
+        float omega = 2.0f * kPi * freq / sampleRate;
+        float sn = std::sin(omega);
+        float cs = std::cos(omega);
+        float beta = std::sqrt(A) / 0.707f;
+
+        float a0 = (A + 1.0f) - (A - 1.0f) * cs + beta * sn;
         b0 = (A * ((A + 1.0f) + (A - 1.0f) * cs + beta * sn)) / a0;
         b1 = (-2.0f * A * ((A - 1.0f) + (A + 1.0f) * cs)) / a0;
         b2 = (A * ((A + 1.0f) + (A - 1.0f) * cs - beta * sn)) / a0;
@@ -391,6 +461,8 @@ private:
     std::vector<float> outRingR;
     std::atomic<size_t> ringWrite{0};
     std::atomic<size_t> ringRead{0};
+    float lastSampleL = 0.0f;
+    float lastSampleR = 0.0f;
 
     std::vector<float> bufL;
     std::vector<float> bufR;
@@ -428,9 +500,9 @@ private:
     std::atomic<float> eqMidDb{1.5f};
     std::atomic<float> eqHighDb{2.0f};
 
-    std::atomic<float> inGain{1.35f};
-    std::atomic<float> outGain{1.6f};
-    std::atomic<float> noiseGate{0.008f};
+    std::atomic<float> inGain{1.4f};
+    std::atomic<float> outGain{1.8f};
+    std::atomic<float> noiseGate{0.005f};
     std::atomic<float> vocalBoost{0.65f};
 
     std::atomic<float> inPeak{0.0f};
@@ -447,6 +519,8 @@ bool DigitalDelayEngine::start() {
     outRingR.assign(kOutRingFrames, 0.0f);
     ringWrite.store(0, std::memory_order_relaxed);
     ringRead.store(0, std::memory_order_relaxed);
+    lastSampleL = 0.0f;
+    lastSampleR = 0.0f;
 
     writeIdx = 0;
     modPhase = 0.0f;
@@ -463,8 +537,7 @@ bool DigitalDelayEngine::start() {
     outCb = std::make_unique<OutputCallback>(*this);
 
     oboe::AudioStreamBuilder inBuilder;
-    inBuilder.setAudioApi(oboe::AudioApi::AAudio)
-        ->setDirection(oboe::Direction::Input)
+    inBuilder.setDirection(oboe::Direction::Input)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
         ->setSharingMode(oboe::SharingMode::Shared)
         ->setInputPreset(oboe::InputPreset::VoiceRecognition)
@@ -475,9 +548,7 @@ bool DigitalDelayEngine::start() {
 
     oboe::Result rIn = inBuilder.openStream(inStream);
     if (rIn != oboe::Result::OK) {
-        inBuilder.setAudioApi(oboe::AudioApi::Unspecified)
-            ->setSharingMode(oboe::SharingMode::Shared)
-            ->setInputPreset(oboe::InputPreset::Camcorder);
+        inBuilder.setInputPreset(oboe::InputPreset::Camcorder);
         rIn = inBuilder.openStream(inStream);
         if (rIn != oboe::Result::OK) {
             cleanupStreams();
@@ -486,56 +557,53 @@ bool DigitalDelayEngine::start() {
     }
 
     int32_t actualSr = inStream->getSampleRate();
-    if (actualSr > 0 && actualSr != kSampleRate) {
+    if (actualSr <= 0) actualSr = kSampleRate;
+    if (actualSr != kSampleRate) {
         reverb.init(actualSr);
         updateFiltersWithRate(actualSr);
     }
 
     int32_t burstFrames = inStream->getFramesPerBurst();
-    if (burstFrames <= 0) burstFrames = 96;
+    if (burstFrames <= 0) burstFrames = 192;
 
-    size_t prefill = std::min<size_t>(static_cast<size_t>(burstFrames) * 2, kOutRingFrames / 4);
+    size_t prefill = std::min<size_t>(static_cast<size_t>(burstFrames) * 3, kOutRingFrames / 4);
     ringWrite.store(prefill, std::memory_order_release);
 
     oboe::AudioStreamBuilder outBuilder;
-    outBuilder.setAudioApi(inStream->getAudioApi())
-        ->setDirection(oboe::Direction::Output)
+    outBuilder.setDirection(oboe::Direction::Output)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
         ->setSharingMode(oboe::SharingMode::Shared)
         ->setUsage(oboe::Usage::Media)
         ->setContentType(oboe::ContentType::Music)
         ->setChannelCount(kChannelCount)
-        ->setSampleRate(actualSr > 0 ? actualSr : kSampleRate)
-        ->setFramesPerCallback(burstFrames)
+        ->setSampleRate(actualSr)
         ->setFormat(oboe::AudioFormat::Float)
         ->setDataCallback(outCb.get());
 
     oboe::Result rOut = outBuilder.openStream(outStream);
     if (rOut != oboe::Result::OK) {
-        outBuilder.setAudioApi(oboe::AudioApi::Unspecified)
-            ->setSharingMode(oboe::SharingMode::Shared);
-        rOut = outBuilder.openStream(outStream);
-        if (rOut != oboe::Result::OK) {
-            cleanupStreams();
-            return false;
-        }
+        cleanupStreams();
+        return false;
     }
 
     int32_t outBurst = outStream->getFramesPerBurst();
     if (outBurst > 0) {
-        outStream->setBufferSizeInFrames(outBurst * 2);
+        outStream->setBufferSizeInFrames(outBurst * 3);
     }
 
+    running.store(true, std::memory_order_release);
+
     if (outStream->start() != oboe::Result::OK) {
+        running.store(false, std::memory_order_release);
         cleanupStreams();
         return false;
     }
     if (inStream->start() != oboe::Result::OK) {
+        running.store(false, std::memory_order_release);
         cleanupStreams();
         return false;
     }
 
-    running.store(true);
     return true;
 }
 
@@ -592,7 +660,7 @@ void DigitalDelayEngine::stopRecording() {
 }
 
 oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) {
-    if (audioStream != inStream.get() || !running.load()) {
+    if (audioStream != inStream.get() || !running.load(std::memory_order_acquire)) {
         return oboe::DataCallbackResult::Stop;
     }
 
@@ -756,7 +824,7 @@ oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *aud
 oboe::DataCallbackResult DigitalDelayEngine::processOutput(oboe::AudioStream *, void *audioData, int32_t numFrames) {
     float *outSamples = static_cast<float *>(audioData);
 
-    if (!running.load()) {
+    if (!running.load(std::memory_order_acquire)) {
         std::fill(outSamples, outSamples + numFrames * kChannelCount, 0.0f);
         return oboe::DataCallbackResult::Stop;
     }
@@ -766,13 +834,15 @@ oboe::DataCallbackResult DigitalDelayEngine::processOutput(oboe::AudioStream *, 
 
     for (int i = 0; i < numFrames; ++i) {
         if (r != w) {
-            outSamples[i * 2] = outRingL[r];
-            outSamples[i * 2 + 1] = outRingR[r];
+            lastSampleL = outRingL[r];
+            lastSampleR = outRingR[r];
             r = (r + 1) % kOutRingFrames;
         } else {
-            outSamples[i * 2] = 0.0f;
-            outSamples[i * 2 + 1] = 0.0f;
+            lastSampleL *= 0.85f;
+            lastSampleR *= 0.85f;
         }
+        outSamples[i * 2] = lastSampleL;
+        outSamples[i * 2 + 1] = lastSampleR;
     }
 
     ringRead.store(r, std::memory_order_release);
