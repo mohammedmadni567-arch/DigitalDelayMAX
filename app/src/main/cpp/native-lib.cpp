@@ -432,9 +432,9 @@ private:
     void updateFiltersWithRate(int sampleRate) {
         float srF = static_cast<float>(sampleRate);
         float b = std::clamp(vocalBoost.load(), 0.0f, 1.0f);
-        eqLowL.setLowShelf(srF, 130.0f, eqLowDb.load() - b * 1.5f);
-        eqMidL.setPeakingEQ(srF, 1450.0f, 1.3f, eqMidDb.load() + b * 4.5f);
-        eqHighL.setHighShelf(srF, 5200.0f, eqHighDb.load() + b * 3.5f);
+        eqLowL.setLowShelf(srF, 180.0f, eqLowDb.load() + b * 2.5f);
+        eqMidL.setPeakingEQ(srF, 1100.0f, 1.0f, eqMidDb.load() + b * 1.8f);
+        eqHighL.setHighShelf(srF, 4200.0f, eqHighDb.load() + b * 1.2f);
     }
 
     void cleanupStreams() {
@@ -496,14 +496,14 @@ private:
     std::atomic<float> revSize{0.55f};
     std::atomic<float> revMix{0.25f};
 
-    std::atomic<float> eqLowDb{0.0f};
-    std::atomic<float> eqMidDb{1.5f};
-    std::atomic<float> eqHighDb{2.0f};
+    std::atomic<float> eqLowDb{1.5f};
+    std::atomic<float> eqMidDb{1.0f};
+    std::atomic<float> eqHighDb{0.5f};
 
-    std::atomic<float> inGain{1.4f};
-    std::atomic<float> outGain{1.8f};
-    std::atomic<float> noiseGate{0.005f};
-    std::atomic<float> vocalBoost{0.65f};
+    std::atomic<float> inGain{1.15f};
+    std::atomic<float> outGain{1.35f};
+    std::atomic<float> noiseGate{0.0f};
+    std::atomic<float> vocalBoost{0.50f};
 
     std::atomic<float> inPeak{0.0f};
     std::atomic<float> outPeak{0.0f};
@@ -674,7 +674,6 @@ oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *aud
     const float *inSamples = static_cast<const float *>(audioData);
     float gIn = inGain.load();
     float gOut = outGain.load();
-    float gateThresh = noiseGate.load();
     float boost = vocalBoost.load();
     float ms = delayMs.load();
     float fb = feedback.load();
@@ -697,24 +696,20 @@ oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *aud
 
     float maxPeakIn = 0.0f;
     float maxPeakOut = 0.0f;
-    float liftScale = 1.0f + boost * 1.15f;
+    float liftScale = 1.0f + boost * 0.35f;
 
     for (int i = 0; i < numFrames; ++i) {
         float raw = inSamples[i] * gIn * liftScale;
         float absRaw = std::fabs(raw);
         if (absRaw > maxPeakIn) maxPeakIn = absRaw;
 
-        float attackCoeff = 0.30f + boost * 0.45f;
-        float releaseCoeff = 0.03f;
+        float attackCoeff = 0.15f + boost * 0.15f;
+        float releaseCoeff = 0.04f;
         float coeff = (absRaw > fastEnv) ? attackCoeff : releaseCoeff;
         fastEnv += (absRaw - fastEnv) * coeff;
 
-        float targetGate = (gateThresh <= 0.0001f || absRaw >= gateThresh) ? 1.0f : 0.0f;
-        float gateCoeff = (targetGate > gateEnv) ? 0.40f : 0.015f;
-        gateEnv += (targetGate - gateEnv) * gateCoeff;
-
-        float transientPunch = 1.0f + (boost * 0.45f) * std::clamp(absRaw - fastEnv * 0.6f, 0.0f, 1.0f);
-        float clean = raw * gateEnv * transientPunch;
+        float bodyFactor = 1.0f + (boost * 0.20f) * std::clamp(fastEnv * 2.0f, 0.0f, 1.0f);
+        float clean = raw * bodyFactor;
 
         clean = eqLowL.process(clean);
         clean = eqMidL.process(clean);
