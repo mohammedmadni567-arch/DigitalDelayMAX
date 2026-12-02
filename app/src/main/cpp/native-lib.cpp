@@ -10,13 +10,14 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 
 namespace {
 
 constexpr int32_t kSampleRate = 48000;
 constexpr int32_t kChannelCount = 2;
 constexpr float kPi = 3.14159265358979323846f;
-constexpr size_t kRecordRingSamples = 48000 * 2 * 4; // ~4 seconds stereo ring buffer
+constexpr size_t kRecordRingSamples = 48000 * 2 * 4;
 
 struct BiquadFilter {
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
@@ -228,7 +229,6 @@ private:
     AllpassFilter allpassR[3];
 };
 
-// Lock-free-style background WAV writer so audio callback stays ultra-low latency
 class AsyncWavRecorder {
 public:
     AsyncWavRecorder() : ring(kRecordRingSamples, 0.0f) {
@@ -264,7 +264,6 @@ public:
         return true;
     }
 
-    // Called from audio thread without blocking on disk I/O
     inline void pushSamples(const float *interleaved, int numFrames) {
         if (!active.load(std::memory_order_acquire)) return;
         size_t total = static_cast<size_t>(numFrames) * static_cast<size_t>(channels);
@@ -275,7 +274,7 @@ public:
         for (size_t i = 0; i < total; ++i) {
             size_t nextW = (w + 1) % cap;
             if (nextW == r) {
-                break; // Drop oldest/excess if disk is slow; never block live audio
+                break;
             }
             ring[w] = std::clamp(interleaved[i], -1.0f, 1.0f);
             w = nextW;
@@ -288,7 +287,6 @@ public:
         bool wasActive = active.exchange(false, std::memory_order_acq_rel);
         if (wasActive) {
             cv.notify_all();
-            // Give writer thread a moment to flush remaining ring samples
             for (int i = 0; i < 40; ++i) {
                 if (writeIdx.load(std::memory_order_acquire) == readIdx.load(std::memory_order_acquire)) {
                     break;
@@ -398,30 +396,22 @@ public:
         reverb.init(kSampleRate);
         updateFilters();
 
-        // Prefer AAudio for lowest possible live mic-to-earphone latency
         oboe::AudioStreamBuilder inBuilder;
-        inBuilder.setAudioApi(oboe::AudioApi::AAudio)
-            ->setDirection(oboe::Direction::Input)
+        inBuilder.setDirection(oboe::Direction::Input)
             ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
             ->setSharingMode(oboe::SharingMode::Exclusive)
-            ->setInputPreset(oboe::InputPreset::Unprocessed)
+            ->setInputPreset(oboe::InputPreset::VoiceRecognition)
             ->setChannelCount(oboe::ChannelCount::Mono)
             ->setSampleRate(kSampleRate)
-            ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Fastest)
             ->setFormat(oboe::AudioFormat::Float)
             ->setDataCallback(this);
 
         oboe::Result rIn = inBuilder.openStream(inStream);
         if (rIn != oboe::Result::OK) {
-            inBuilder.setInputPreset(oboe::InputPreset::VoiceRecognition)
-                ->setSharingMode(oboe::SharingMode::Shared);
+            inBuilder.setSharingMode(oboe::SharingMode::Shared)
+                ->setInputPreset(oboe::InputPreset::Camcorder);
             rIn = inBuilder.openStream(inStream);
-            if (rIn != oboe::Result::OK) {
-                inBuilder.setAudioApi(oboe::AudioApi::Unspecified)
-                    ->setInputPreset(oboe::InputPreset::Camcorder);
-                rIn = inBuilder.openStream(inStream);
-                if (rIn != oboe::Result::OK) return false;
-            }
+            if (rIn != oboe::Result::OK) return false;
         }
 
         int32_t actualSr = inStream->getSampleRate();
@@ -431,18 +421,16 @@ public:
         }
 
         int32_t burstFrames = inStream->getFramesPerBurst();
-        if (burstFrames <= 0) burstFrames = 96;
+        if (burstFrames <= 0) burstFrames = 128;
 
         oboe::AudioStreamBuilder outBuilder;
-        outBuilder.setAudioApi(inStream->getAudioApi())
-            ->setDirection(oboe::Direction::Output)
+        outBuilder.setDirection(oboe::Direction::Output)
             ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
             ->setSharingMode(oboe::SharingMode::Exclusive)
             ->setUsage(oboe::Usage::Media)
             ->setContentType(oboe::ContentType::Music)
             ->setChannelCount(kChannelCount)
             ->setSampleRate(actualSr > 0 ? actualSr : kSampleRate)
-            ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Fastest)
             ->setFramesPerCallback(burstFrames)
             ->setFormat(oboe::AudioFormat::Float);
 
@@ -457,7 +445,6 @@ public:
             }
         }
 
-        // Minimum safe buffer size (1 burst) for fastest direct earphone monitoring
         int32_t outBurst = outStream->getFramesPerBurst();
         if (outBurst > 0) {
             outStream->setBufferSizeInFrames(outBurst);
@@ -575,7 +562,6 @@ public:
             clean = eqMidL.process(clean);
             clean = eqHighL.process(clean);
 
-            // Direct live mic signal to earphone
             float liveL = isWetOnly ? 0.0f : clean;
             float liveR = isWetOnly ? 0.0f : clean;
 
@@ -583,4 +569,24 @@ public:
             float echoOutR = 0.0f;
 
             if (!isBypass) {
-                float effectiveMs = ms
+                float effectiveMs = ms;
+                switch (mode) {
+                    case 0: effectiveMs = std::clamp(ms, 10.0f, 50.0f); break;
+                    case 1: effectiveMs = std::clamp(ms, 50.0f, 200.0f); break;
+                    case 2: effectiveMs = std::clamp(ms, 200.0f, 800.0f); break;
+                    case 3: effectiveMs = std::clamp(ms, 800.0f, 3200.0f); break;
+                    default:
+                        effectiveMs = std::clamp(ms, 30.0f, 2000.0f);
+                        break;
+                }
+
+                float modOffset = 0.0f;
+                if (mode == 5) {
+                    modPhase += 2.0f * kPi * 1.4f / static_cast<float>(sr);
+                    if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
+                    modOffset = std::sin(modPhase) * 1.8f;
+                } else if (mode == 6) {
+                    modPhase += 2.0f * kPi * 2.6f / static_cast<float>(sr);
+                    if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
+                    modOffset = std::sin(modPhase) * 4.5f;
+     
