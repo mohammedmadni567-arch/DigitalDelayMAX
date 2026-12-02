@@ -18,7 +18,7 @@ constexpr int32_t kSampleRate = 48000;
 constexpr int32_t kChannelCount = 2;
 constexpr float kPi = 3.14159265358979323846f;
 constexpr size_t kRecordRingSamples = 48000 * 2 * 4;
-constexpr size_t kOutRingFrames = 4096; // ~85ms max capacity, kept low for minimal latency
+constexpr size_t kOutRingFrames = 4096;
 
 struct BiquadFilter {
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
@@ -457,7 +457,6 @@ private:
     std::shared_ptr<oboe::AudioStream> inStream;
     std::shared_ptr<oboe::AudioStream> outStream;
 
-    // Stereo ring buffer between mic callback and earphone callback
     std::vector<float> outRingL;
     std::vector<float> outRingR;
     std::atomic<size_t> ringWrite{0};
@@ -565,7 +564,6 @@ bool DigitalDelayEngine::start() {
     int32_t burstFrames = inStream->getFramesPerBurst();
     if (burstFrames <= 0) burstFrames = 96;
 
-    // Pre-fill small initial headroom (~1.5 bursts) so syllables don't chop at start
     size_t prefill = std::min<size_t>(static_cast<size_t>(burstFrames) * 2, kOutRingFrames / 4);
     ringWrite.store(prefill, std::memory_order_release);
 
@@ -597,4 +595,318 @@ bool DigitalDelayEngine::start() {
         outStream->setBufferSizeInFrames(outBurst * 2);
     }
 
-    if (outStream
+    if (outStream->start() != oboe::Result::OK) {
+        cleanupStreams();
+        return false;
+    }
+    if (inStream->start() != oboe::Result::OK) {
+        cleanupStreams();
+        return false;
+    }
+
+    running.store(true);
+    return true;
+}
+
+void DigitalDelayEngine::stop() {
+    recorder.stop();
+    if (!running.exchange(false)) return;
+    cleanupStreams();
+}
+
+void DigitalDelayEngine::setDelayParams(float ms, float fb, float mix, int mode, bool pp, bool hold, bool bypass) {
+    delayMs.store(std::clamp(ms, 10.0f, 3200.0f));
+    feedback.store(std::clamp(fb, 0.0f, 0.94f));
+    echoMix.store(std::clamp(mix, 0.0f, 1.0f));
+    delayMode.store(std::clamp(mode, 0, 7));
+    pingPong.store(pp);
+    holdLoop.store(hold);
+    bypassed.store(bypass);
+}
+
+void DigitalDelayEngine::setReverbParams(int type, float size, float mix) {
+    revType.store(type);
+    revSize.store(size);
+    revMix.store(mix);
+    reverb.updateParams(type, size, mix);
+}
+
+void DigitalDelayEngine::setEqParams(float lowDb, float midDb, float highDb) {
+    eqLowDb.store(std::clamp(lowDb, -15.0f, 15.0f));
+    eqMidDb.store(std::clamp(midDb, -15.0f, 15.0f));
+    eqHighDb.store(std::clamp(highDb, -15.0f, 15.0f));
+    eqDirty.store(true);
+}
+
+void DigitalDelayEngine::setIoParams(float inG, float outG, float gate, bool wet) {
+    inGain.store(std::clamp(inG, 0.0f, 4.0f));
+    outGain.store(std::clamp(outG, 0.0f, 4.0f));
+    noiseGate.store(std::clamp(gate, 0.0f, 0.25f));
+    wetOnly.store(wet);
+}
+
+void DigitalDelayEngine::setVocalBoost(float boost) {
+    vocalBoost.store(std::clamp(boost, 0.0f, 1.0f));
+    eqDirty.store(true);
+}
+
+bool DigitalDelayEngine::startRecording(const std::string &path) {
+    int sr = outStream ? outStream->getSampleRate() : kSampleRate;
+    if (sr <= 0) sr = kSampleRate;
+    return recorder.start(path, sr, kChannelCount);
+}
+
+void DigitalDelayEngine::stopRecording() {
+    recorder.stop();
+}
+
+oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) {
+    if (audioStream != inStream.get() || !running.load()) {
+        return oboe::DataCallbackResult::Stop;
+    }
+
+    int32_t sr = audioStream->getSampleRate();
+    if (sr <= 0) sr = kSampleRate;
+
+    if (eqDirty.exchange(false)) {
+        updateFiltersWithRate(sr);
+    }
+
+    const float *inSamples = static_cast<const float *>(audioData);
+    float gIn = inGain.load();
+    float gOut = outGain.load();
+    float gateThresh = noiseGate.load();
+    float boost = vocalBoost.load();
+    float ms = delayMs.load();
+    float fb = feedback.load();
+    float mix = echoMix.load();
+    int mode = delayMode.load();
+    bool pp = pingPong.load();
+    bool hold = holdLoop.load();
+    bool isBypass = bypassed.load();
+    bool isWetOnly = wetOnly.load();
+
+    size_t bufLen = bufL.size();
+    if (bufLen < 64) return oboe::DataCallbackResult::Continue;
+
+    if (recScratch.size() < static_cast<size_t>(numFrames * kChannelCount)) {
+        recScratch.resize(static_cast<size_t>(numFrames * kChannelCount));
+    }
+
+    size_t w = ringWrite.load(std::memory_order_relaxed);
+    size_t r = ringRead.load(std::memory_order_acquire);
+
+    float maxPeakIn = 0.0f;
+    float maxPeakOut = 0.0f;
+    float liftScale = 1.0f + boost * 1.15f;
+
+    for (int i = 0; i < numFrames; ++i) {
+        float raw = inSamples[i] * gIn * liftScale;
+        float absRaw = std::fabs(raw);
+        if (absRaw > maxPeakIn) maxPeakIn = absRaw;
+
+        float attackCoeff = 0.30f + boost * 0.45f;
+        float releaseCoeff = 0.03f;
+        float coeff = (absRaw > fastEnv) ? attackCoeff : releaseCoeff;
+        fastEnv += (absRaw - fastEnv) * coeff;
+
+        float targetGate = (gateThresh <= 0.0001f || absRaw >= gateThresh) ? 1.0f : 0.0f;
+        float gateCoeff = (targetGate > gateEnv) ? 0.40f : 0.015f;
+        gateEnv += (targetGate - gateEnv) * gateCoeff;
+
+        float transientPunch = 1.0f + (boost * 0.45f) * std::clamp(absRaw - fastEnv * 0.6f, 0.0f, 1.0f);
+        float clean = raw * gateEnv * transientPunch;
+
+        clean = eqLowL.process(clean);
+        clean = eqMidL.process(clean);
+        clean = eqHighL.process(clean);
+
+        float liveL = isWetOnly ? 0.0f : clean;
+        float liveR = isWetOnly ? 0.0f : clean;
+
+        float echoOutL = 0.0f;
+        float echoOutR = 0.0f;
+
+        if (!isBypass) {
+            float effectiveMs = ms;
+            switch (mode) {
+                case 0: effectiveMs = std::clamp(ms, 10.0f, 50.0f); break;
+                case 1: effectiveMs = std::clamp(ms, 50.0f, 200.0f); break;
+                case 2: effectiveMs = std::clamp(ms, 200.0f, 800.0f); break;
+                case 3: effectiveMs = std::clamp(ms, 800.0f, 3200.0f); break;
+                default:
+                    effectiveMs = std::clamp(ms, 30.0f, 2000.0f);
+                    break;
+            }
+
+            float modOffset = 0.0f;
+            if (mode == 5) {
+                modPhase += 2.0f * kPi * 1.4f / static_cast<float>(sr);
+                if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
+                modOffset = std::sin(modPhase) * 1.8f;
+            } else if (mode == 6) {
+                modPhase += 2.0f * kPi * 2.6f / static_cast<float>(sr);
+                if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
+                modOffset = std::sin(modPhase) * 4.5f;
+            }
+
+            float delaySamplesF = ((effectiveMs + modOffset) * 0.001f) * static_cast<float>(sr);
+            delaySamplesF = std::clamp(delaySamplesF, 16.0f, static_cast<float>(bufLen - 4));
+
+            float echoL = readInterpolated(bufL, delaySamplesF);
+            float echoR = readInterpolated(bufR, pp ? delaySamplesF * 1.035f : delaySamplesF);
+
+            if (mode == 4 || mode == 7) {
+                echoL = std::tanh(echoL * 1.25f);
+                echoR = std::tanh(echoR * 1.25f);
+            }
+
+            float effFb = hold ? std::max(fb, 0.88f) : fb;
+            float feedInL = hold ? 0.0f : clean;
+            float feedInR = hold ? 0.0f : clean;
+
+            float nextL, nextR;
+            if (pp) {
+                nextL = feedInL + echoR * effFb;
+                nextR = feedInR * 0.5f + echoL * effFb;
+            } else {
+                nextL = feedInL + echoL * effFb;
+                nextR = feedInR + echoR * effFb;
+            }
+
+            if (mode == 4 || mode == 5 || mode == 7) {
+                float lpAlpha = (mode == 5) ? 0.24f : 0.34f;
+                tapeLpL += lpAlpha * (nextL - tapeLpL);
+                tapeLpR += lpAlpha * (nextR - tapeLpR);
+                nextL = tapeLpL;
+                nextR = tapeLpR;
+            }
+
+            bufL[writeIdx] = std::clamp(nextL, -1.5f, 1.5f);
+            bufR[writeIdx] = std::clamp(nextR, -1.5f, 1.5f);
+            writeIdx = (writeIdx + 1) % bufLen;
+
+            echoOutL = echoL * mix * 1.35f;
+            echoOutR = echoR * mix * 1.35f;
+        }
+
+        float combinedL = liveL + echoOutL;
+        float combinedR = liveR + echoOutR;
+
+        float revL = combinedL;
+        float revR = combinedR;
+        reverb.processStereo(combinedL, combinedR, revL, revR);
+
+        float finalL = std::tanh(revL * gOut);
+        float finalR = std::tanh(revR * gOut);
+
+        float peakFrame = std::max(std::fabs(finalL), std::fabs(finalR));
+        if (peakFrame > maxPeakOut) maxPeakOut = peakFrame;
+
+        recScratch[i * 2] = finalL;
+        recScratch[i * 2 + 1] = finalR;
+
+        size_t nextW = (w + 1) % kOutRingFrames;
+        if (nextW != r) {
+            outRingL[w] = finalL;
+            outRingR[w] = finalR;
+            w = nextW;
+        }
+    }
+
+    ringWrite.store(w, std::memory_order_release);
+    recorder.pushSamples(recScratch.data(), numFrames);
+
+    inPeak.store(std::clamp(maxPeakIn, 0.0f, 1.0f));
+    outPeak.store(std::clamp(maxPeakOut, 0.0f, 1.0f));
+    return oboe::DataCallbackResult::Continue;
+}
+
+oboe::DataCallbackResult DigitalDelayEngine::processOutput(oboe::AudioStream *, void *audioData, int32_t numFrames) {
+    float *outSamples = static_cast<float *>(audioData);
+
+    if (!running.load()) {
+        std::fill(outSamples, outSamples + numFrames * kChannelCount, 0.0f);
+        return oboe::DataCallbackResult::Stop;
+    }
+
+    size_t r = ringRead.load(std::memory_order_relaxed);
+    size_t w = ringWrite.load(std::memory_order_acquire);
+
+    for (int i = 0; i < numFrames; ++i) {
+        if (r != w) {
+            outSamples[i * 2] = outRingL[r];
+            outSamples[i * 2 + 1] = outRingR[r];
+            r = (r + 1) % kOutRingFrames;
+        } else {
+            outSamples[i * 2] = 0.0f;
+            outSamples[i * 2 + 1] = 0.0f;
+        }
+    }
+
+    ringRead.store(r, std::memory_order_release);
+    return oboe::DataCallbackResult::Continue;
+}
+
+DigitalDelayEngine gEngine;
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL Java_com_qadri_ddm_MainActivity_startEngine(JNIEnv *, jobject) {
+    return gEngine.start() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_stopEngine(JNIEnv *, jobject) {
+    gEngine.stop();
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setDelayParams(
+        JNIEnv *, jobject, jfloat delayMs, jfloat feedback, jfloat mix,
+        jint mode, jboolean pingPong, jboolean hold, jboolean bypass) {
+    gEngine.setDelayParams(
+        delayMs, feedback, mix, mode,
+        pingPong == JNI_TRUE, hold == JNI_TRUE, bypass == JNI_TRUE
+    );
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setReverbParams(
+        JNIEnv *, jobject, jint type, jfloat size, jfloat mix) {
+    gEngine.setReverbParams(type, size, mix);
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setEqParams(
+        JNIEnv *, jobject, jfloat lowDb, jfloat midDb, jfloat highDb) {
+    gEngine.setEqParams(lowDb, midDb, highDb);
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setIoParams(
+        JNIEnv *, jobject, jfloat inGain, jfloat outGain, jfloat noiseGate, jboolean wetOnly) {
+    gEngine.setIoParams(inGain, outGain, noiseGate, wetOnly == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setVocalBoost(
+        JNIEnv *, jobject, jfloat boost) {
+    gEngine.setVocalBoost(boost);
+}
+
+JNIEXPORT jfloatArray JNICALL Java_com_qadri_ddm_MainActivity_getLevels(JNIEnv *env, jobject) {
+    jfloatArray arr = env->NewFloatArray(2);
+    float vals[2] = { gEngine.getInPeak(), gEngine.getOutPeak() };
+    env->SetFloatArrayRegion(arr, 0, 2, vals);
+    return arr;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_qadri_ddm_MainActivity_startRecording(JNIEnv *env, jobject, jstring jpath) {
+    const char *cpath = env->GetStringUTFChars(jpath, nullptr);
+    std::string path(cpath ? cpath : "");
+    env->ReleaseStringUTFChars(jpath, cpath);
+    return gEngine.startRecording(path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_stopRecording(JNIEnv *, jobject) {
+    gEngine.stopRecording();
+}
+
+}
