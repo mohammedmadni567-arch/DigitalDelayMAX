@@ -220,7 +220,7 @@ class MainActivity : AppCompatActivity() {
         topHeader.addView(modeHint)
         topPanel.addView(topHeader)
 
-        // 4 Knobs Row
+        // 4 True Physical Pedal Style Knobs Row
         val knobRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -944,7 +944,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(6))
         })
         val knob = RotaryKnobView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60))
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
             setValue(initVal)
             onValueChanged = onChange
         }
@@ -1043,6 +1043,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Asli BOSS DD-3 Digital Delay Pedals (Conical dark shape, shiny metallic centers, pointer) ko model karta hai.
     class RotaryKnobView(context: Context) : View(context) {
         private var value = 0.5f
         private var lastY = 0f
@@ -1077,32 +1078,72 @@ class MainActivity : AppCompatActivity() {
             super.onDraw(canvas)
             val cx = width / 2f
             val cy = height / 2f
-            val r = (minOf(width, height) / 2f) - 6f
+            val r = (minOf(width, height) / 2f) - 4f
 
+            // Shadow
             paint.style = Paint.Style.FILL
-            paint.color = Color.parseColor("#0D131D")
+            paint.color = Color.parseColor("#0F1318")
+            canvas.drawCircle(cx, cy + 2f, r, paint)
+
+            // Conical bottom skirt (base)
+            paint.color = Color.parseColor("#212529")
             canvas.drawCircle(cx, cy, r, paint)
 
-            paint.color = Color.parseColor("#1E88E5")
-            canvas.drawCircle(cx, cy, r * 0.78f, paint)
+            // Top cylindrical body (dark charcoal)
+            paint.color = Color.parseColor("#15181C")
+            canvas.drawCircle(cx, cy, r * 0.88f, paint)
 
+            // Vintage outer grooves / ridges (subtle radial markers for grip)
             paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 3f
-            paint.color = Color.parseColor("#80D8FF")
-            canvas.drawCircle(cx, cy, r * 0.78f, paint)
+            paint.color = Color.parseColor("#1A1D24")
+            paint.strokeWidth = 2f
+            for (i in 0 until 16) {
+                val angle = Math.toRadians((i * 22.5))
+                val xStart = cx + (r * 0.72f * cos(angle)).toFloat()
+                val yStart = cy + (r * 0.72f * sin(angle)).toFloat()
+                val xEnd = cx + (r * 0.84f * cos(angle)).toFloat()
+                val yEnd = cy + (r * 0.84f * sin(angle)).toFloat()
+                canvas.drawLine(xStart, yStart, xEnd, yEnd, paint)
+            }
 
+            // High-end inner metallic cap (shiny deep metallic blue overlay)
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#1B689C")
+            canvas.drawCircle(cx, cy, r * 0.62f, paint)
+
+            // Center shiny silver hub ring
+            paint.style = Paint.Style.STROKE
+            paint.color = Color.parseColor("#B1C5D4")
+            paint.strokeWidth = 3f
+            canvas.drawCircle(cx, cy, r * 0.52f, paint)
+
+            // Outer indicator ring edge (light highlight)
+            paint.color = Color.parseColor("#7CA8D6")
+            paint.strokeWidth = 1.5f
+            canvas.drawCircle(cx, cy, r * 0.62f, paint)
+
+            // Calculate rotation pointer
             val angleDeg = 135f + value * 270f
             val rad = Math.toRadians(angleDeg.toDouble())
-            val x2 = cx + (r * 0.65f * cos(rad)).toFloat()
-            val y2 = cy + (r * 0.65f * sin(rad)).toFloat()
+            val xStart = cx + (r * 0.20f * cos(rad)).toFloat()
+            val yStart = cy + (r * 0.20f * sin(rad)).toFloat()
+            val xEnd = cx + (r * 0.88f * cos(rad)).toFloat()
+            val yEnd = cy + (r * 0.88f * sin(rad)).toFloat()
 
-            paint.strokeWidth = 5f
+            // Asli delay pointer is a robust high-contrast line stretching on both metallic and plastic bodies
+            paint.strokeWidth = 5.5f
             paint.strokeCap = Paint.Cap.ROUND
             paint.color = Color.WHITE
-            canvas.drawLine(cx, cy, x2, y2, paint)
+            canvas.drawLine(xStart, yStart, xEnd, yEnd, paint)
+
+            // White center-cap highlight marker dot
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#EAF2F8")
+            canvas.drawCircle(cx, cy, r * 0.12f, paint)
         }
     }
 
+    // Traditional mode selection switch with multi-step settings.
     class ModeDialView(context: Context) : View(context) {
         private var mode = 2
         var onModeChanged: ((Int) -> Unit)? = null
@@ -1152,21 +1193,65 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawText(labels[i], tx, ty, textPaint)
             }
 
+            // Vintage dial base shadow
             paint.style = Paint.Style.FILL
-            paint.color = Color.parseColor("#0D131D")
+            paint.color = Color.parseColor("#0A0D11")
+            canvas.drawCircle(cx, cy + 2f, r, paint)
+
+            // Massive conical dial base skirt
+            paint.color = Color.parseColor("#1D2126")
             canvas.drawCircle(cx, cy, r, paint)
 
-            paint.color = Color.parseColor("#1976D2")
-            canvas.drawCircle(cx, cy, r * 0.78f, paint)
+            // Circular switch groove (dark)
+            paint.color = Color.parseColor("#121518")
+            canvas.drawCircle(cx, cy, r * 0.88f, paint)
 
-            val rad = Math.toRadians((mode * 45.0))
-            val x2 = cx + (r * 0.65f * cos(rad)).toFloat()
-            val y2 = cy + (r * 0.65f * sin(rad)).toFloat()
+            // Heavy knurled side grooves
             paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 5f
+            paint.color = Color.parseColor("#181B21")
+            paint.strokeWidth = 2f
+            for (i in 0 until 24) {
+                val angle = Math.toRadians((i * 15.0))
+                val xS = cx + (r * 0.76f * cos(angle)).toFloat()
+                val yS = cy + (r * 0.76f * sin(angle)).toFloat()
+                val xE = cx + (r * 0.88f * cos(angle)).toFloat()
+                val yE = cy + (r * 0.88f * sin(angle)).toFloat()
+                canvas.drawLine(xS, yS, xE, yE, paint)
+            }
+
+            // Dark blue reflective central metallic cap
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#165F93")
+            canvas.drawCircle(cx, cy, r * 0.65f, paint)
+
+            // Silver rim
+            paint.style = Paint.Style.STROKE
+            paint.color = Color.parseColor("#A3B6C6")
+            paint.strokeWidth = 3f
+            canvas.drawCircle(cx, cy, r * 0.52f, paint)
+
+            // Outer cap edge (metallic reflection highlight)
+            paint.color = Color.parseColor("#6FA1CF")
+            paint.strokeWidth = 1.5f
+            canvas.drawCircle(cx, cy, r * 0.65f, paint)
+
+            // Pointing line towards active step
+            val rad = Math.toRadians((mode * 45.0))
+            val xStart = cx + (r * 0.15f * cos(rad)).toFloat()
+            val yStart = cy + (r * 0.15f * sin(rad)).toFloat()
+            val xEnd = cx + (r * 0.90f * cos(rad)).toFloat()
+            val yEnd = cy + (r * 0.90f * sin(rad)).toFloat()
+
+            // Asli pointer line is high contrast white & wide
+            paint.strokeWidth = 6f
             paint.strokeCap = Paint.Cap.ROUND
-            paint.color = Color.parseColor("#00E5FF")
-            canvas.drawLine(cx, cy, x2, y2, paint)
+            paint.color = Color.WHITE
+            canvas.drawLine(xStart, yStart, xEnd, yEnd, paint)
+
+            // White accent center marker
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#E2EBF5")
+            canvas.drawCircle(cx, cy, r * 0.12f, paint)
         }
     }
 }
