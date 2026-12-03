@@ -573,4 +573,499 @@ private:
             ->setChannelCount(kChannelCount)
             ->setFormat(oboe::AudioFormat::Float)
             ->setDataCallback(outCb.get());
-        if (b2.open
+        if (b2.openStream(outStream) == oboe::Result::OK && outStream) return true;
+
+        oboe::AudioStreamBuilder b3;
+        b3.setDirection(oboe::Direction::Output)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setDataCallback(outCb.get());
+        return (b3.openStream(outStream) == oboe::Result::OK && outStream);
+    }
+
+    std::unique_ptr<InputCallback> inCb;
+    std::unique_ptr<OutputCallback> outCb;
+    std::shared_ptr<oboe::AudioStream> inStream;
+    std::shared_ptr<oboe::AudioStream> outStream;
+
+    std::vector<float> outRingL;
+    std::vector<float> outRingR;
+    std::atomic<size_t> ringWrite{0};
+    std::atomic<size_t> ringRead{0};
+    float lastSampleL = 0.0f;
+    float lastSampleR = 0.0f;
+
+    std::vector<float> bufL;
+    std::vector<float> bufR;
+    std::vector<float> recScratch;
+    size_t writeIdx = 0;
+    float modPhase = 0.0f;
+    float smoothedDelayMs = 380.0f;
+    float tapeLpL = 0.0f;
+    float tapeLpR = 0.0f;
+    float compEnv = 0.0f;
+    float sibEnv = 0.0f;
+    float outLimitEnv = 0.0f;
+    float stereoSpreadZ = 0.0f;
+
+    BiquadFilter rumbleCutIn;
+    BiquadFilter hissCutIn;
+    BiquadFilter deEssBand;
+    BiquadFilter eqLowL;
+    BiquadFilter eqMidL;
+    BiquadFilter eqHighL;
+    BiquadFilter fbHpL;
+    BiquadFilter fbHpR;
+    std::atomic<bool> eqDirty{true};
+
+    ProReverb reverb;
+    AsyncWavRecorder recorder;
+
+    std::atomic<bool> running{false};
+    std::atomic<float> delayMs{380.0f};
+    std::atomic<float> feedback{0.48f};
+    std::atomic<float> echoMix{0.55f};
+    std::atomic<int> delayMode{2};
+    std::atomic<bool> pingPong{true};
+    std::atomic<bool> holdLoop{false};
+    std::atomic<bool> bypassed{false};
+    std::atomic<bool> wetOnly{false};
+
+    std::atomic<int> revType{2};
+    std::atomic<float> revSize{0.55f};
+    std::atomic<float> revMix{0.20f};
+
+    std::atomic<float> eqLowDb{1.8f};
+    std::atomic<float> eqMidDb{1.0f};
+    std::atomic<float> eqHighDb{0.5f};
+
+    std::atomic<float> inGain{0.95f};
+    std::atomic<float> outGain{1.10f};
+    std::atomic<float> noiseGate{0.0f};
+    std::atomic<float> vocalBoost{0.50f};
+
+    std::atomic<float> inPeak{0.0f};
+    std::atomic<float> outPeak{0.0f};
+};
+
+bool DigitalDelayEngine::start() {
+    if (running.load()) return true;
+
+    size_t maxDelaySamples = static_cast<size_t>(kSampleRate * 3.5f) + 64;
+    bufL.assign(maxDelaySamples, 0.0f);
+    bufR.assign(maxDelaySamples, 0.0f);
+    outRingL.assign(kOutRingFrames, 0.0f);
+    outRingR.assign(kOutRingFrames, 0.0f);
+    recScratch.assign(4096 * kChannelCount, 0.0f);
+
+    ringWrite.store(0, std::memory_order_relaxed);
+    ringRead.store(0, std::memory_order_relaxed);
+    lastSampleL = 0.0f;
+    lastSampleR = 0.0f;
+
+    writeIdx = 0;
+    modPhase = 0.0f;
+    smoothedDelayMs = delayMs.load();
+    tapeLpL = tapeLpR = 0.0f;
+    compEnv = 0.0f;
+    sibEnv = 0.0f;
+    outLimitEnv = 0.0f;
+    stereoSpreadZ = 0.0f;
+    inPeak.store(0.0f);
+    outPeak.store(0.0f);
+
+    rumbleCutIn.reset();
+    hissCutIn.reset();
+    deEssBand.reset();
+    eqLowL.reset();
+    eqMidL.reset();
+    eqHighL.reset();
+    fbHpL.reset();
+    fbHpR.reset();
+
+    reverb.init(kSampleRate);
+    updateFilters();
+
+    inCb = std::make_unique<InputCallback>(*this);
+    outCb = std::make_unique<OutputCallback>(*this);
+
+    if (!openInputWithFallback()) {
+        cleanupStreams();
+        return false;
+    }
+
+    int32_t actualSr = inStream->getSampleRate();
+    if (actualSr <= 0) actualSr = kSampleRate;
+    reverb.init(actualSr);
+    updateFiltersWithRate(actualSr);
+
+    int32_t burstFrames = inStream->getFramesPerBurst();
+    if (burstFrames <= 0) burstFrames = 192;
+
+    size_t prefill = std::min<size_t>(static_cast<size_t>(burstFrames) * 3, kOutRingFrames / 4);
+    ringWrite.store(prefill, std::memory_order_release);
+
+    if (!openOutputWithFallback(actualSr)) {
+        cleanupStreams();
+        return false;
+    }
+
+    int32_t outBurst = outStream->getFramesPerBurst();
+    if (outBurst > 0) {
+        outStream->setBufferSizeInFrames(outBurst * 3);
+    }
+
+    running.store(true, std::memory_order_release);
+
+    if (outStream->start() != oboe::Result::OK) {
+        running.store(false, std::memory_order_release);
+        cleanupStreams();
+        return false;
+    }
+    if (inStream->start() != oboe::Result::OK) {
+        running.store(false, std::memory_order_release);
+        cleanupStreams();
+        return false;
+    }
+
+    return true;
+}
+
+void DigitalDelayEngine::stop() {
+    recorder.stop();
+    if (!running.exchange(false)) return;
+    cleanupStreams();
+}
+
+void DigitalDelayEngine::setDelayParams(float ms, float fb, float mix, int mode, bool pp, bool hold, bool bypass) {
+    delayMs.store(std::clamp(ms, 10.0f, 3200.0f));
+    feedback.store(std::clamp(fb, 0.0f, 0.92f));
+    echoMix.store(std::clamp(mix, 0.0f, 1.0f));
+    delayMode.store(std::clamp(mode, 0, 7));
+    pingPong.store(pp);
+    holdLoop.store(hold);
+    bypassed.store(bypass);
+}
+
+void DigitalDelayEngine::setReverbParams(int type, float size, float mix) {
+    revType.store(type);
+    revSize.store(size);
+    revMix.store(mix);
+    reverb.updateParams(type, size, mix);
+}
+
+void DigitalDelayEngine::setEqParams(float lowDb, float midDb, float highDb) {
+    eqLowDb.store(std::clamp(lowDb, -15.0f, 15.0f));
+    eqMidDb.store(std::clamp(midDb, -15.0f, 15.0f));
+    eqHighDb.store(std::clamp(highDb, -15.0f, 15.0f));
+    eqDirty.store(true);
+}
+
+void DigitalDelayEngine::setIoParams(float inG, float outG, float gate, bool wet) {
+    inGain.store(std::clamp(inG, 0.0f, 4.0f));
+    outGain.store(std::clamp(outG, 0.0f, 4.0f));
+    noiseGate.store(std::clamp(gate, 0.0f, 0.25f));
+    wetOnly.store(wet);
+}
+
+void DigitalDelayEngine::setVocalBoost(float boost) {
+    vocalBoost.store(std::clamp(boost, 0.0f, 1.0f));
+    eqDirty.store(true);
+}
+
+bool DigitalDelayEngine::startRecording(const std::string &path) {
+    int sr = outStream ? outStream->getSampleRate() : kSampleRate;
+    if (sr <= 0) sr = kSampleRate;
+    return recorder.start(path, sr, kChannelCount);
+}
+
+void DigitalDelayEngine::stopRecording() {
+    recorder.stop();
+}
+
+oboe::DataCallbackResult DigitalDelayEngine::processInput(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) {
+    if (audioStream != inStream.get() || !running.load(std::memory_order_acquire)) {
+        return oboe::DataCallbackResult::Stop;
+    }
+
+    int32_t sr = audioStream->getSampleRate();
+    if (sr <= 0) sr = kSampleRate;
+
+    if (eqDirty.exchange(false)) {
+        updateFiltersWithRate(sr);
+    }
+
+    const float *inSamples = static_cast<const float *>(audioData);
+    float gIn = inGain.load();
+    float gOut = outGain.load();
+    float boost = vocalBoost.load();
+    float targetMs = delayMs.load();
+    float fb = feedback.load();
+    float mix = echoMix.load();
+    int mode = delayMode.load();
+    bool pp = pingPong.load();
+    bool hold = holdLoop.load();
+    bool isBypass = bypassed.load();
+    bool isWetOnly = wetOnly.load();
+
+    size_t bufLen = bufL.size();
+    if (bufLen < 64) return oboe::DataCallbackResult::Continue;
+
+    if (recScratch.size() < static_cast<size_t>(numFrames * kChannelCount)) {
+        recScratch.resize(static_cast<size_t>(numFrames * kChannelCount));
+    }
+
+    size_t w = ringWrite.load(std::memory_order_relaxed);
+    size_t r = ringRead.load(std::memory_order_acquire);
+
+    float maxPeakIn = 0.0f;
+    float maxPeakOut = 0.0f;
+    float liftScale = 0.90f + boost * 0.20f;
+
+    int32_t inCh = audioStream->getChannelCount();
+    if (inCh <= 0) inCh = 1;
+
+    float effectiveTargetMs = targetMs;
+    switch (mode) {
+        case 0: effectiveTargetMs = std::clamp(targetMs, 10.0f, 50.0f); break;
+        case 1: effectiveTargetMs = std::clamp(targetMs, 50.0f, 200.0f); break;
+        case 2: effectiveTargetMs = std::clamp(targetMs, 200.0f, 800.0f); break;
+        case 3: effectiveTargetMs = std::clamp(targetMs, 800.0f, 3200.0f); break;
+        default: effectiveTargetMs = std::clamp(targetMs, 30.0f, 2000.0f); break;
+    }
+
+    float compAttack = 1.0f - std::exp(-1.0f / (0.010f * static_cast<float>(sr)));
+    float compRelease = 1.0f - std::exp(-1.0f / (0.120f * static_cast<float>(sr)));
+    float limAttack = 1.0f - std::exp(-1.0f / (0.002f * static_cast<float>(sr)));
+    float limRelease = 1.0f - std::exp(-1.0f / (0.085f * static_cast<float>(sr)));
+
+    for (int i = 0; i < numFrames; ++i) {
+        float raw = inSamples[i * inCh] * gIn * liftScale;
+        float absRaw = std::fabs(raw);
+        if (absRaw > maxPeakIn) maxPeakIn = absRaw;
+
+        // 1. Crystal-clean input conditioning
+        float cleanIn = rumbleCutIn.process(raw);
+        cleanIn = hissCutIn.process(cleanIn);
+
+        // 2. Transparent De-Esser (only reduces sharp s/sh peaks)
+        float sibSig = deEssBand.process(cleanIn);
+        float absSib = std::fabs(sibSig);
+        sibEnv += (absSib - sibEnv) * ((absSib > sibEnv) ? 0.10f : 0.006f);
+        float sibReduce = std::clamp((sibEnv - 0.055f) * 2.5f, 0.0f, 0.40f);
+        cleanIn -= sibSig * sibReduce;
+
+        // 3. Transparent Studio Leveler (keeps real original voice dynamics clear & full)
+        float absClean = std::fabs(cleanIn);
+        compEnv += (absClean - compEnv) * ((absClean > compEnv) ? compAttack : compRelease);
+        float compGain = 1.0f;
+        if (compEnv > 0.22f) {
+            float excess = compEnv - 0.22f;
+            float target = 0.22f + excess * 0.50f;
+            compGain = target / (compEnv + 1e-6f);
+        }
+        float shapedMono = cleanIn * compGain * (1.10f + boost * 0.08f);
+
+        // 4. Natural Vocal EQ
+        shapedMono = eqLowL.process(shapedMono);
+        shapedMono = eqMidL.process(shapedMono);
+        shapedMono = eqHighL.process(shapedMono);
+
+        // 5. Detailed Stereo Output Imaging
+        float diffSample = shapedMono - stereoSpreadZ;
+        stereoSpreadZ += 0.22f * diffSample;
+        float detailL = shapedMono + diffSample * 0.18f;
+        float detailR = shapedMono - diffSample * 0.18f;
+
+        float liveL = isWetOnly ? 0.0f : detailL;
+        float liveR = isWetOnly ? 0.0f : detailR;
+
+        float echoOutL = 0.0f;
+        float echoOutR = 0.0f;
+
+        smoothedDelayMs += 0.0025f * (effectiveTargetMs - smoothedDelayMs);
+
+        if (!isBypass) {
+            float modOffset = 0.0f;
+            if (mode == 5) {
+                modPhase += 2.0f * kPi * 1.2f / static_cast<float>(sr);
+                if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
+                modOffset = std::sin(modPhase) * 1.2f;
+            } else if (mode == 6) {
+                modPhase += 2.0f * kPi * 2.2f / static_cast<float>(sr);
+                if (modPhase > 2.0f * kPi) modPhase -= 2.0f * kPi;
+                modOffset = std::sin(modPhase) * 2.6f;
+            }
+
+            float delaySamplesF = ((smoothedDelayMs + modOffset) * 0.001f) * static_cast<float>(sr);
+            delaySamplesF = std::clamp(delaySamplesF, 16.0f, static_cast<float>(bufLen - 4));
+
+            float echoL = readInterpolated(bufL, delaySamplesF);
+            float echoR = readInterpolated(bufR, pp ? delaySamplesF * 1.032f : delaySamplesF);
+
+            float effFb = hold ? std::max(fb, 0.86f) : fb;
+            float feedInL = hold ? 0.0f : detailL;
+            float feedInR = hold ? 0.0f : detailR;
+
+            float nextL, nextR;
+            if (pp) {
+                nextL = feedInL + echoR * effFb;
+                nextR = feedInR * 0.65f + echoL * effFb;
+            } else {
+                nextL = feedInL + echoL * effFb;
+                nextR = feedInR + echoR * effFb;
+            }
+
+            // Clean sub-bass trim so feedback never gets muddy
+            nextL = fbHpL.process(nextL);
+            nextR = fbHpR.process(nextR);
+
+            // Pure crystal-clear original voice repeats in Digital modes (0,1,2,3,6);
+            // Warm vintage damping ONLY in Analog (4), Tape (5), and Warm (7) modes
+            if (mode == 4 || mode == 5 || mode == 7) {
+                float tailAlpha = (mode == 5) ? 0.28f : 0.36f;
+                tapeLpL += tailAlpha * (nextL - tapeLpL);
+                tapeLpR += tailAlpha * (nextR - tapeLpR);
+                nextL = tapeLpL;
+                nextR = tapeLpR;
+            }
+
+            bufL[writeIdx] = std::clamp(nextL, -1.2f, 1.2f);
+            bufR[writeIdx] = std::clamp(nextR, -1.2f, 1.2f);
+            writeIdx = (writeIdx + 1) % bufLen;
+
+            echoOutL = echoL * mix * 1.15f;
+            echoOutR = echoR * mix * 1.15f;
+        }
+
+        float combinedL = liveL + echoOutL;
+        float combinedR = liveR + echoOutR;
+
+        float revL = combinedL;
+        float revR = combinedR;
+        reverb.processStereo(combinedL, combinedR, revL, revR);
+
+        // 6. Crystal-Clear Stereo Mastering Limiter (zero speaker crackle, 100% original tone)
+        float scaledL = revL * gOut;
+        float scaledR = revR * gOut;
+        float stereoPeak = std::max(std::fabs(scaledL), std::fabs(scaledR));
+        outLimitEnv += (stereoPeak - outLimitEnv) * ((stereoPeak > outLimitEnv) ? limAttack : limRelease);
+        float masterGain = (outLimitEnv > 0.82f) ? (0.82f / (outLimitEnv + 1e-6f)) : 1.0f;
+
+        float finalL = softLimitSpeaker(scaledL * masterGain);
+        float finalR = softLimitSpeaker(scaledR * masterGain);
+
+        float peakFrame = std::max(std::fabs(finalL), std::fabs(finalR));
+        if (peakFrame > maxPeakOut) maxPeakOut = peakFrame;
+
+        recScratch[i * 2] = finalL;
+        recScratch[i * 2 + 1] = finalR;
+
+        size_t nextW = (w + 1) % kOutRingFrames;
+        if (nextW != r) {
+            outRingL[w] = finalL;
+            outRingR[w] = finalR;
+            w = nextW;
+        }
+    }
+
+    ringWrite.store(w, std::memory_order_release);
+    recorder.pushSamples(recScratch.data(), numFrames);
+
+    inPeak.store(std::clamp(maxPeakIn, 0.0f, 1.0f));
+    outPeak.store(std::clamp(maxPeakOut, 0.0f, 1.0f));
+    return oboe::DataCallbackResult::Continue;
+}
+
+oboe::DataCallbackResult DigitalDelayEngine::processOutput(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) {
+    float *outSamples = static_cast<float *>(audioData);
+    int32_t outCh = audioStream ? audioStream->getChannelCount() : kChannelCount;
+    if (outCh <= 0) outCh = kChannelCount;
+
+    if (!running.load(std::memory_order_acquire)) {
+        std::fill(outSamples, outSamples + numFrames * outCh, 0.0f);
+        return oboe::DataCallbackResult::Stop;
+    }
+
+    size_t r = ringRead.load(std::memory_order_relaxed);
+    size_t w = ringWrite.load(std::memory_order_acquire);
+
+    for (int i = 0; i < numFrames; ++i) {
+        if (r != w) {
+            lastSampleL = outRingL[r];
+            lastSampleR = outRingR[r];
+            r = (r + 1) % kOutRingFrames;
+        } else {
+            lastSampleL *= 0.85f;
+            lastSampleR *= 0.85f;
+        }
+        for (int c = 0; c < outCh; ++c) {
+            outSamples[i * outCh + c] = (c % 2 == 0) ? lastSampleL : lastSampleR;
+        }
+    }
+
+    ringRead.store(r, std::memory_order_release);
+    return oboe::DataCallbackResult::Continue;
+}
+
+DigitalDelayEngine gEngine;
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL Java_com_qadri_ddm_MainActivity_startEngine(JNIEnv *, jobject) {
+    return gEngine.start() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_stopEngine(JNIEnv *, jobject) {
+    gEngine.stop();
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setDelayParams(
+        JNIEnv *, jobject, jfloat delayMs, jfloat feedback, jfloat mix,
+        jint mode, jboolean pingPong, jboolean hold, jboolean bypass) {
+    gEngine.setDelayParams(
+        delayMs, feedback, mix, mode,
+        pingPong == JNI_TRUE, hold == JNI_TRUE, bypass == JNI_TRUE
+    );
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setReverbParams(
+        JNIEnv *, jobject, jint type, jfloat size, jfloat mix) {
+    gEngine.setReverbParams(type, size, mix);
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setEqParams(
+        JNIEnv *, jobject, jfloat lowDb, jfloat midDb, jfloat highDb) {
+    gEngine.setEqParams(lowDb, midDb, highDb);
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setIoParams(
+        JNIEnv *, jobject, jfloat inGain, jfloat outGain, jfloat noiseGate, jboolean wetOnly) {
+    gEngine.setIoParams(inGain, outGain, noiseGate, wetOnly == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_setVocalBoost(
+        JNIEnv *, jobject, jfloat boost) {
+    gEngine.setVocalBoost(boost);
+}
+
+JNIEXPORT jfloatArray JNICALL Java_com_qadri_ddm_MainActivity_getLevels(JNIEnv *env, jobject) {
+    jfloatArray arr = env->NewFloatArray(2);
+    float vals[2] = { gEngine.getInPeak(), gEngine.getOutPeak() };
+    env->SetFloatArrayRegion(arr, 0, 2, vals);
+    return arr;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_qadri_ddm_MainActivity_startRecording(JNIEnv *env, jobject, jstring jpath) {
+    const char *cpath = env->GetStringUTFChars(jpath, nullptr);
+    std::string path(cpath ? cpath : "");
+    env->ReleaseStringUTFChars(jpath, cpath);
+    return gEngine.startRecording(path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_qadri_ddm_MainActivity_stopRecording(JNIEnv *, jobject) {
+    gEngine.stopRecording();
+}
+
+}
