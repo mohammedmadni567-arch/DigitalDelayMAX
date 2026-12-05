@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
-import android.media.*
 import android.os.*
 import android.provider.MediaStore
 import android.view.*
@@ -27,12 +26,15 @@ class MainActivity : AppCompatActivity() {
         init {
             System.loadLibrary("native-lib")
         }
-        private const val SAMPLE_RATE = 48000
         private const val REQ_MIC = 101
+        val MODE_LABELS = arrayOf("50", "200", "800", "3.2s", "ANLG", "TAPE", "MOD", "WARM")
+        val MODE_DISPLAY = arrayOf("50ms", "200ms", "800ms", "3.2s", "ANLG", "TAPE", "MOD", "WARM")
     }
 
     private external fun nativeInit(sampleRate: Float)
-    private external fun nativeProcess(inMono: FloatArray, outStereo: FloatArray, frames: Int)
+    private external fun nativeStartAudio(): Boolean
+    private external fun nativeStopAudio()
+    private external fun nativeGetSampleRate(): Int
     private external fun nativeSetParams(
         echoLevel: Float, feedback: Float, delayMs: Float,
         reverbMix: Float, reverbDecay: Float, reverbDamp: Float,
@@ -43,8 +45,9 @@ class MainActivity : AppCompatActivity() {
     private external fun nativeClearTails()
     private external fun nativeGetInMeter(): Float
     private external fun nativeGetOutMeter(): Float
+    private external fun nativeSetRecording(enabled: Boolean)
+    private external fun nativeDrainRecording(): ShortArray
 
-    // DSP Parameters
     private var echoLevel = 0.55f
     private var feedback = 0.48f
     private var delayMs = 380f
@@ -54,30 +57,27 @@ class MainActivity : AppCompatActivity() {
     private var eqLowDb = 2.0f
     private var eqPresDb = 3.5f
     private var deEssAmt = 0.65f
-    private var gateThresh = 0.0025f
+    private var gateThresh = 0.0020f
     private var masterGain = 1.0f
     private var pingPong = true
     private var hold = false
     private var onlyEcho = false
     private var bypass = false
     private var screenAlwaysOn = false
-    private var presetIdx = 1
+    private var modeIdx = 2
 
-    // Audio Thread & Recording
-    @Volatile private var isAudioRunning = false
+    private var isAudioRunning = false
     @Volatile private var isRecording = false
-    private var audioThread: Thread? = null
-    private val pcmLock = Any()
+    private var recDrainThread: Thread? = null
     private var wavBuffer = ByteArrayOutputStream()
 
-    // UI References
     private lateinit var inLeds: List<View>
     private lateinit var outLeds: List<View>
     private lateinit var checkLed: View
     private lateinit var knobLevel: RotaryKnobView
     private lateinit var knobFeedback: RotaryKnobView
     private lateinit var knobTime: RotaryKnobView
-    private lateinit var knobMode: RotaryKnobView
+    private lateinit var knobMode: ModeRingKnobView
     private lateinit var txtLevel: TextView
     private lateinit var txtFeedback: TextView
     private lateinit var txtTime: TextView
@@ -91,7 +91,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabDryEcho: TextView
     private lateinit var tabOnlyEcho: TextView
     private lateinit var btnScreenOn: TextView
-    private lateinit var txtPresetLabel: TextView
     private lateinit var btnTapTempo: TextView
     private lateinit var drawerContainer: FrameLayout
     private lateinit var drawerHome: LinearLayout
@@ -101,6 +100,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var drawerSettings: LinearLayout
 
     private var lastTapTime = 0L
+    private var currentDrawer: View? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private val meterTicker = object : Runnable {
         override fun run() {
@@ -116,15 +116,16 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor("#0B0F17")
         window.navigationBarColor = Color.parseColor("#0B0F17")
-        nativeInit(SAMPLE_RATE.toFloat())
+        nativeInit(48000f)
         buildUI()
-        applyNaatPreset(1)
+        applyMode(2)
         uiHandler.post(meterTicker)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         uiHandler.removeCallbacks(meterTicker)
+        stopRecordingIfActive()
         stopAudioEngine()
     }
 
@@ -152,72 +153,95 @@ class MainActivity : AppCompatActivity() {
         screenAlwaysOn = !screenAlwaysOn
         if (screenAlwaysOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            btnScreenOn.text = "☀ SCREEN\nALWAYS ON"
-            btnScreenOn.background = roundBg("#FEF3C7", 10, "#F59E0B", 2)
-            btnScreenOn.setTextColor(Color.parseColor("#92400E"))
+            btnScreenOn.text = "Keep Screen ON: ON"
+            btnScreenOn.background = roundBg("#10B981", 10)
+            btnScreenOn.setTextColor(Color.WHITE)
             Toast.makeText(this, "Screen Always ON Enabled", Toast.LENGTH_SHORT).show()
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            btnScreenOn.text = "☀ SCREEN\nAUTO OFF"
-            btnScreenOn.background = roundBg("#FFFFFF", 10, "#CBD5E1", 1)
-            btnScreenOn.setTextColor(Color.parseColor("#1E293B"))
+            btnScreenOn.text = "Keep Screen ON: OFF"
+            btnScreenOn.background = roundBg("#334155", 10)
+            btnScreenOn.setTextColor(Color.parseColor("#E2E8F0"))
+            Toast.makeText(this, "Screen Always ON Disabled", Toast.LENGTH_SHORT).show()
         }
     }
 
+    private fun applyMode(idx: Int) {
+        modeIdx = idx.coerceIn(0, 7)
+        knobMode.setModeIndex(modeIdx)
+        txtMode.text = MODE_DISPLAY[modeIdx]
+        when (modeIdx) {
+            0 -> { delayMs = 50f; reverbMix = 0.20f }
+            1 -> { delayMs = 200f; reverbMix = 0.26f }
+            2 -> { delayMs = 380f; reverbMix = 0.32f }
+            3 -> { delayMs = 850f; reverbMix = 0.42f }
+            4 -> { delayMs = 340f; reverbDamp = 0.50f; eqLowDb = 3.0f }
+            5 -> { delayMs = 420f; reverbDamp = 0.55f; feedback = 0.54f }
+            6 -> { delayMs = 390f; reverbMix = 0.40f; eqPresDb = 4.0f }
+            7 -> { delayMs = 460f; reverbMix = 0.44f; eqLowDb = 3.5f }
+        }
+        knobTime.setNormalized(((delayMs - 50f) / 1150f).coerceIn(0f, 1f))
+        txtTime.text = "${delayMs.toInt()}ms"
+        val bpm = (60000f / delayMs).toInt()
+        btnTapTempo.text = "●  TAP TEMPO ($bpm BPM)"
+        pushParams()
+    }
+
     private fun applyNaatPreset(index: Int) {
-        presetIdx = index
         when (index) {
-            0 -> { // SOFT NAAT
+            0 -> {
                 echoLevel = 0.42f; feedback = 0.36f; delayMs = 310f
                 reverbMix = 0.24f; reverbDecay = 0.76f; eqLowDb = 2.5f; eqPresDb = 2.5f
-                txtMode.text = "SOFT NAAT"
-                txtPresetLabel.text = "PRESET 1 • SOFT NAAT"
+                modeIdx = 4
             }
-            1 -> { // STUDIO NAAT PRO
+            1 -> {
                 echoLevel = 0.55f; feedback = 0.48f; delayMs = 380f
                 reverbMix = 0.32f; reverbDecay = 0.82f; eqLowDb = 2.0f; eqPresDb = 3.5f
-                txtMode.text = "STUDIO PRO"
-                txtPresetLabel.text = "PRESET 2 • STUDIO NAAT PRO"
+                modeIdx = 2
             }
-            else -> { // GRAND MAHFIL
+            else -> {
                 echoLevel = 0.66f; feedback = 0.58f; delayMs = 490f
                 reverbMix = 0.46f; reverbDecay = 0.88f; eqLowDb = 3.0f; eqPresDb = 4.0f
-                txtMode.text = "MAHFIL"
-                txtPresetLabel.text = "PRESET 3 • GRAND MAHFIL"
+                modeIdx = 7
             }
         }
         knobLevel.setNormalized(echoLevel)
         knobFeedback.setNormalized(feedback / 0.88f)
-        knobTime.setNormalized((delayMs - 80f) / 1120f)
-        knobMode.setNormalized(index / 2f)
+        knobTime.setNormalized(((delayMs - 50f) / 1150f).coerceIn(0f, 1f))
+        knobMode.setModeIndex(modeIdx)
         txtLevel.text = "${(echoLevel * 100).toInt()}%"
         txtFeedback.text = "${(feedback * 100).toInt()}%"
         txtTime.text = "${delayMs.toInt()}ms"
+        txtMode.text = MODE_DISPLAY[modeIdx]
         val bpm = (60000f / delayMs).toInt()
-        btnTapTempo.text = "● TAP TEMPO ($bpm BPM • ${delayMs.toInt()}ms)"
+        btnTapTempo.text = "●  TAP TEMPO ($bpm BPM)"
         pushParams()
     }
 
     private fun buildUI() {
-        val outer = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F17"))
-            isFillViewport = true
-        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setBackgroundColor(Color.parseColor("#0B0F17"))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
+
         val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundBg("#F3EFE2", 24, "#1E2530", 3)
             setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
         }
 
-        // --- TOP DSP HEAD ---
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg("#161E29", 16)
-            setPadding(dp(12), dp(10), dp(12), dp(12))
+            background = roundBg("#161E29", 18)
+            setPadding(dp(10), dp(10), dp(10), dp(12))
         }
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -225,7 +249,7 @@ class MainActivity : AppCompatActivity() {
         }
         val metersCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f)
         }
         inLeds = addMeterRow(metersCol, "IN ")
         outLeds = addMeterRow(metersCol, "OUT")
@@ -237,7 +261,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f)
         }
         checkCol.addView(TextView(this).apply {
-            text = "CHECK"; textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD
+            text = "CHECK"; textSize = 10f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#CBD5E1"))
         })
         checkLed = View(this).apply {
@@ -248,17 +272,17 @@ class MainActivity : AppCompatActivity() {
         topRow.addView(checkCol)
 
         topRow.addView(TextView(this).apply {
-            text = "ULTIMATE NAAT\n32-BIT • 48kHz"
-            textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.END
+            text = "8-MODE PRO\nBOSS DSP"
+            textSize = 10f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.END
             setTextColor(Color.parseColor("#5CC8F8"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f)
         })
         head.addView(topRow)
 
-        // 4 Knobs Row
         val knobsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
+            gravity = Gravity.BOTTOM
+            setPadding(0, dp(8), 0, 0)
         }
         val k1 = makeKnobCol("E. LEVEL", "55%") { norm ->
             echoLevel = norm
@@ -277,45 +301,52 @@ class MainActivity : AppCompatActivity() {
         knobsRow.addView(k2.third)
 
         val k3 = makeKnobCol("TIME", "380ms") { norm ->
-            delayMs = 80f + norm * 1120f
+            delayMs = 50f + norm * 1150f
             txtTime.text = "${delayMs.toInt()}ms"
             val bpm = (60000f / delayMs).toInt()
-            btnTapTempo.text = "● TAP TEMPO ($bpm BPM • ${delayMs.toInt()}ms)"
+            btnTapTempo.text = "●  TAP TEMPO ($bpm BPM)"
             pushParams()
         }
         knobTime = k3.first; txtTime = k3.second
         knobsRow.addView(k3.third)
 
-        val k4 = makeKnobCol("MODE", "STUDIO PRO") { norm ->
-            val idx = when {
-                norm < 0.33f -> 0
-                norm < 0.66f -> 1
-                else -> 2
-            }
-            if (idx != presetIdx) applyNaatPreset(idx)
+        val modeCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f)
         }
-        knobMode = k4.first; txtMode = k4.second
-        knobsRow.addView(k4.third)
+        modeCol.addView(TextView(this).apply {
+            text = "MODE"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E2E8F0"))
+        })
+        knobMode = ModeRingKnobView(this) { idx -> applyMode(idx) }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(92), dp(84))
+        }
+        txtMode = TextView(this).apply {
+            text = "800ms"; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#5CC8F8"))
+        }
+        modeCol.addView(knobMode); modeCol.addView(txtMode)
+        knobsRow.addView(modeCol)
         head.addView(knobsRow)
         shell.addView(head)
 
-        // --- MIDDLE BUTTONS MATRIX ---
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(10), dp(2), dp(4))
+            setPadding(dp(2), dp(12), dp(2), dp(5))
         }
-        val recLbl = makeSideLabel("RECORD", "WAV 48kHz", false)
+        val recLbl = makeSideLabel("RECORD", "WAV Studio", false)
         txtRecSub = recLbl.second
         row1.addView(recLbl.first)
 
-        btnRec = makePillBtn("● REC", "#2563EB") { toggleRecording() }
+        btnRec = makePillBtn("• REC", "#2563EB") { toggleRecording() }
         row1.addView(btnRec)
 
         btnStereo = makePillBtn("L ↔ R", "#2563EB") {
             pingPong = !pingPong
             btnStereo.text = if (pingPong) "L ↔ R" else "MONO"
-            btnStereo.background = roundBg(if (pingPong) "#2563EB" else "#475569", 9)
+            btnStereo.background = roundBg(if (pingPong) "#2563EB" else "#475569", 10)
             pushParams()
         }
         row1.addView(btnStereo)
@@ -325,7 +356,7 @@ class MainActivity : AppCompatActivity() {
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(4), dp(2), dp(8))
+            setPadding(dp(2), dp(5), dp(2), dp(10))
         }
         val micLbl = makeSideLabel("LIVE MIC", "Status: OFF", false)
         txtMicSub = micLbl.second
@@ -336,29 +367,28 @@ class MainActivity : AppCompatActivity() {
 
         btnHold = makePillBtn("HOLD", "#2563EB") {
             hold = !hold
-            btnHold.background = roundBg(if (hold) "#D97706" else "#2563EB", 9)
+            btnHold.background = roundBg(if (hold) "#D97706" else "#2563EB", 10)
             pushParams()
         }
         row2.addView(btnHold)
         row2.addView(makeSideLabel("HOLD", "Echo Loop", true).first)
         shell.addView(row2)
 
-        // --- MIX TABS ---
         val mixBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = roundBg("#E4DEC9", 14)
+            background = roundBg("#E4DEC9", 18)
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
         tabDryEcho = TextView(this).apply {
-            text = "LIVE MIX (DRY + ECHO)"; textSize = 10f; typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER; setPadding(dp(6), dp(8), dp(6), dp(8))
-            setTextColor(Color.WHITE); background = roundBg("#2563EB", 10)
+            text = "LIVE MIX (DRY + ECHO)"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER; setPadding(dp(6), dp(9), dp(6), dp(9))
+            setTextColor(Color.WHITE); background = roundBg("#2563EB", 15)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { setOnlyEchoMode(false) }
         }
         tabOnlyEcho = TextView(this).apply {
-            text = "0ms MIXER (ONLY ECHO)"; textSize = 10f; typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER; setPadding(dp(6), dp(8), dp(6), dp(8))
+            text = "0ms MIXER (ONLY ECHO)"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER; setPadding(dp(6), dp(9), dp(6), dp(9))
             setTextColor(Color.parseColor("#1E293B"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { setOnlyEchoMode(true) }
@@ -366,82 +396,63 @@ class MainActivity : AppCompatActivity() {
         mixBar.addView(tabDryEcho); mixBar.addView(tabOnlyEcho)
         shell.addView(mixBar)
 
-        // --- BRAND ROW + SCREEN ALWAYS ON BUTTON ---
-        val brandRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(8), dp(2), dp(8))
-        }
-        btnScreenOn = TextView(this).apply {
-            text = "☀ SCREEN\nAUTO OFF"; textSize = 9f; typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER; setPadding(dp(8), dp(6), dp(8), dp(6))
-            setTextColor(Color.parseColor("#1E293B"))
-            background = roundBg("#FFFFFF", 10, "#CBD5E1", 1)
-            setOnClickListener { toggleScreenAlwaysOn() }
-        }
-        brandRow.addView(btnScreenOn)
-
         val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(10))
+            setOnClickListener { showDrawer(drawerHome) }
         }
         titleCol.addView(TextView(this).apply {
-            text = "Digital Delay MAX"; textSize = 19f; typeface = Typeface.DEFAULT_BOLD
+            text = "Digital Delay MAX"; textSize = 24f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#1E3A8A")); gravity = Gravity.CENTER
         })
         titleCol.addView(TextView(this).apply {
-            text = "@madni • NAAT VOCAL DSP"; textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD
+            text = "@madni • PRO DSP ENGINE"; textSize = 11f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#475569")); gravity = Gravity.CENTER
         })
-        brandRow.addView(titleCol)
+        shell.addView(titleCol)
 
-        val btnClear = TextView(this).apply {
-            text = "✦ TAIL\nCLEAN"; textSize = 9f; typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER; setPadding(dp(10), dp(6), dp(10), dp(6))
-            setTextColor(Color.parseColor("#1E293B"))
-            background = roundBg("#FFFFFF", 10, "#CBD5E1", 1)
-            setOnClickListener {
-                nativeClearTails()
-                Toast.makeText(this@MainActivity, "Echo tail cleared", Toast.LENGTH_SHORT).show()
-            }
-        }
-        brandRow.addView(btnClear)
-        shell.addView(brandRow)
-
-        // --- LOWER PEDAL PAD / DRAWERS ---
         drawerContainer = FrameLayout(this).apply {
             background = roundBg("#222B38", 18)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(185)
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
         }
 
-        // Drawer 1: Home Pedal Pad
         drawerHome = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
-        drawerHome.addView(TextView(this).apply {
-            text = "DDM"; textSize = 30f; typeface = Typeface.DEFAULT_BOLD
+        val ddmSpacer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        ddmSpacer.addView(TextView(this).apply {
+            text = "DDM"; textSize = 38f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#5594A3B8")); gravity = Gravity.CENTER
         })
-        txtPresetLabel = TextView(this).apply {
-            text = "PRESET 2 • STUDIO NAAT PRO"; textSize = 11f; typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#5CC8F8")); gravity = Gravity.CENTER
-            setPadding(0, dp(2), 0, dp(16))
-        }
-        drawerHome.addView(txtPresetLabel)
+        ddmSpacer.addView(TextView(this).apply {
+            text = "DIGITAL DELAY MAX"; textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#7794A3B8")); gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, 0)
+        })
+        drawerHome.addView(ddmSpacer)
+
         btnTapTempo = TextView(this).apply {
-            text = "● TAP TEMPO (158 BPM • 380ms)"; textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+            text = "●  TAP TEMPO (158 BPM)"; textSize = 13f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE); gravity = Gravity.CENTER
-            background = roundBg("#131922", 12, "#334155", 1)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = roundBg("#131922", 18, "#334155", 1)
+            setPadding(dp(12), dp(13), dp(12), dp(13))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             setOnClickListener { handleTapTempo() }
         }
         drawerHome.addView(btnTapTempo)
 
-        // Drawer 2: Reverb
         drawerReverb = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         addSlider(drawerReverb, "Studio Hall Reverb Mix", 32, 85) { p ->
             reverbMix = p / 100f; pushParams(); "$p%"
@@ -453,13 +464,11 @@ class MainActivity : AppCompatActivity() {
             reverbDamp = p / 100f; pushParams(); "$p%"
         }
 
-        // Drawer 3: 3 Naat Presets
         drawerPresets = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        addPresetBtn(drawerPresets, "PRESET 1 – SOFT NAAT", "Gentle warm echo + subtle room") { applyNaatPreset(0) }
-        addPresetBtn(drawerPresets, "PRESET 2 – STUDIO NAAT PRO", "Crystal presence + rich studio echo") { applyNaatPreset(1) }
-        addPresetBtn(drawerPresets, "PRESET 3 – GRAND MAHFIL", "Deep hall reverb + spacious echo") { applyNaatPreset(2) }
+        addPresetBtn(drawerPresets, "PRESET 1 – SOFT NAAT", "Gentle warm echo + subtle studio room") { applyNaatPreset(0) }
+        addPresetBtn(drawerPresets, "PRESET 2 – STUDIO NAAT PRO", "Crystal presence + rich smooth echo") { applyNaatPreset(1) }
+        addPresetBtn(drawerPresets, "PRESET 3 – GRAND MAHFIL", "Deep hall reverb + spacious long echo") { applyNaatPreset(2) }
 
-        // Drawer 4: EQ & Clarity
         drawerEq = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         addSlider(drawerEq, "Vocal Warmth (240Hz)", 55, 100) { p ->
             eqLowDb = (p - 40) * 0.12f; pushParams(); String.format("%.1f dB", eqLowDb)
@@ -471,12 +480,21 @@ class MainActivity : AppCompatActivity() {
             deEssAmt = p / 100f; pushParams(); "$p%"
         }
 
-        // Drawer 5: Settings
         drawerSettings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        addSlider(drawerSettings, "Input Noise Gate", 25, 100) { p ->
+        btnScreenOn = TextView(this).apply {
+            text = "Keep Screen ON: OFF"; textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER; setTextColor(Color.parseColor("#E2E8F0"))
+            background = roundBg("#334155", 10); setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+            setOnClickListener { toggleScreenAlwaysOn() }
+        }
+        drawerSettings.addView(btnScreenOn)
+        addSlider(drawerSettings, "Input Noise Gate", 15, 100) { p ->
             gateThresh = p * 0.00015f; pushParams(); "$p%"
         }
-        addSlider(drawerSettings, "Master Output Gain", 100, 130) { p ->
+        addSlider(drawerSettings, "Master Output Gain", 100, 140) { p ->
             masterGain = p / 100f; pushParams(); "$p%"
         }
 
@@ -485,16 +503,18 @@ class MainActivity : AppCompatActivity() {
         drawerContainer.addView(drawerPresets)
         drawerContainer.addView(drawerEq)
         drawerContainer.addView(drawerSettings)
+        currentDrawer = drawerHome
         shell.addView(drawerContainer)
 
-        // --- BOTTOM DOCK ---
+        root.addView(shell)
+
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundBg("#131922", 14)
             setPadding(dp(6), dp(6), dp(6), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            ).apply { topMargin = dp(6) }
         }
         lateinit var bypassBtn: TextView
         bypassBtn = makeDockBtn("⚡\nBYPASS") {
@@ -503,21 +523,21 @@ class MainActivity : AppCompatActivity() {
             pushParams()
         }
         dock.addView(bypassBtn)
-        dock.addView(makeDockBtn("🌊\nREVERB") { showDrawer(drawerReverb) })
-        dock.addView(makeDockBtn("⭐\nPRESETS") { showDrawer(drawerPresets) })
-        dock.addView(makeDockBtn("🎚️\nEQ") { showDrawer(drawerEq) })
-        dock.addView(makeDockBtn("⚙\nSETTINGS") { showDrawer(drawerSettings) })
-        shell.addView(dock)
+        dock.addView(makeDockBtn("🌊\nREVERB") { toggleDrawer(drawerReverb) })
+        dock.addView(makeDockBtn("⭐\nPRESETS") { toggleDrawer(drawerPresets) })
+        dock.addView(makeDockBtn("🎚️\nEQ") { toggleDrawer(drawerEq) })
+        dock.addView(makeDockBtn("⚙\nSETTINGS") { toggleDrawer(drawerSettings) })
+        root.addView(dock)
 
-        // Tap DDM header to return to Home Pedal Pad
-        titleCol.setOnClickListener { showDrawer(drawerHome) }
+        setContentView(root)
+    }
 
-        root.addView(shell)
-        outer.addView(root)
-        setContentView(outer)
+    private fun toggleDrawer(target: View) {
+        if (currentDrawer == target) showDrawer(drawerHome) else showDrawer(target)
     }
 
     private fun showDrawer(target: View) {
+        currentDrawer = target
         listOf(drawerHome, drawerReverb, drawerPresets, drawerEq, drawerSettings).forEach {
             it.visibility = if (it == target) View.VISIBLE else View.GONE
         }
@@ -525,9 +545,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun setOnlyEchoMode(only: Boolean) {
         onlyEcho = only
-        tabDryEcho.background = if (!only) roundBg("#2563EB", 10) else null
+        tabDryEcho.background = if (!only) roundBg("#2563EB", 15) else null
         tabDryEcho.setTextColor(if (!only) Color.WHITE else Color.parseColor("#1E293B"))
-        tabOnlyEcho.background = if (only) roundBg("#2563EB", 10) else null
+        tabOnlyEcho.background = if (only) roundBg("#2563EB", 15) else null
         tabOnlyEcho.setTextColor(if (only) Color.WHITE else Color.parseColor("#1E293B"))
         pushParams()
     }
@@ -538,10 +558,10 @@ class MainActivity : AppCompatActivity() {
             val diff = now - lastTapTime
             if (diff in 120..1200) {
                 delayMs = diff.toFloat()
-                knobTime.setNormalized((delayMs - 80f) / 1120f)
+                knobTime.setNormalized(((delayMs - 50f) / 1150f).coerceIn(0f, 1f))
                 txtTime.text = "${delayMs.toInt()}ms"
                 val bpm = (60000f / delayMs).toInt()
-                btnTapTempo.text = "● TAP TEMPO ($bpm BPM • ${delayMs.toInt()}ms)"
+                btnTapTempo.text = "●  TAP TEMPO ($bpm BPM)"
                 pushParams()
             }
         }
@@ -569,101 +589,81 @@ class MainActivity : AppCompatActivity() {
 
     private fun startAudioEngine() {
         if (isAudioRunning) return
+        val ok = nativeStartAudio()
+        if (!ok) {
+            Toast.makeText(this, "AAudio Ultra-Low Latency start failed", Toast.LENGTH_SHORT).show()
+            return
+        }
         isAudioRunning = true
+        pushParams()
+        val fsKhz = nativeGetSampleRate() / 1000
         btnMic.text = "MIC LIVE"
-        btnMic.background = roundBg("#10B981", 9)
-        txtMicSub.text = "Status: LIVE"
+        btnMic.background = roundBg("#10B981", 10)
+        txtMicSub.text = "LIVE (${fsKhz}kHz)"
         checkLed.background = roundBg("#EF4444", 10, "#1E293B", 1)
-
-        audioThread = Thread {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val frames = 256
-            val minIn = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
-            val minOut = AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
-
-            val recorder = AudioRecord(
-                MediaRecorder.AudioSource.UNPROCESSED,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_FLOAT,
-                maxOf(minIn, frames * 8)
-            )
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(SAMPLE_RATE)
-                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .build()
-                )
-                .setBufferSizeInBytes(maxOf(minOut, frames * 16))
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .build()
-
-            val inBuf = FloatArray(frames)
-            val outBuf = FloatArray(frames * 2)
-            recorder.startRecording()
-            track.play()
-
-            while (isAudioRunning) {
-                val read = recorder.read(inBuf, 0, frames, AudioRecord.READ_BLOCKING)
-                if (read > 0) {
-                    nativeProcess(inBuf, outBuf, read)
-                    track.write(outBuf, 0, read * 2, AudioTrack.WRITE_BLOCKING)
-                    if (isRecording) {
-                        synchronized(pcmLock) {
-                            for (i in 0 until read * 2) {
-                                val s = (outBuf[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                                wavBuffer.write(s.toInt() and 0xFF)
-                                wavBuffer.write((s.toInt() shr 8) and 0xFF)
-                            }
-                        }
-                    }
-                }
-            }
-            try { recorder.stop(); recorder.release() } catch (_: Exception) {}
-            try { track.stop(); track.release() } catch (_: Exception) {}
-        }.apply { start() }
     }
 
     private fun stopAudioEngine() {
         if (!isAudioRunning) return
+        stopRecordingIfActive()
+        nativeStopAudio()
         isAudioRunning = false
-        try { audioThread?.join(500) } catch (_: Exception) {}
-        audioThread = null
         btnMic.text = "MIC OFF"
-        btnMic.background = roundBg("#475569", 9)
+        btnMic.background = roundBg("#475569", 10)
         txtMicSub.text = "Status: OFF"
         checkLed.background = roundBg("#451A1A", 10, "#1E293B", 1)
     }
 
     private fun toggleRecording() {
         if (!isRecording) {
-            if (!isAudioRunning) toggleMic()
-            synchronized(pcmLock) { wavBuffer = ByteArrayOutputStream() }
+            if (!isAudioRunning) startAudioEngine()
+            if (!isAudioRunning) return
+            wavBuffer = ByteArrayOutputStream()
             isRecording = true
+            nativeSetRecording(true)
             btnRec.text = "■ STOP"
-            btnRec.background = roundBg("#EF4444", 9)
+            btnRec.background = roundBg("#EF4444", 10)
             txtRecSub.text = "Recording..."
+            recDrainThread = Thread {
+                while (isRecording) {
+                    val chunk = nativeDrainRecording()
+                    if (chunk.isNotEmpty()) {
+                        for (s in chunk) {
+                            val v = s.toInt()
+                            wavBuffer.write(v and 0xFF)
+                            wavBuffer.write((v shr 8) and 0xFF)
+                        }
+                    }
+                    try { Thread.sleep(50) } catch (_: Exception) {}
+                }
+            }.apply { start() }
         } else {
-            isRecording = false
-            btnRec.text = "● REC"
-            btnRec.background = roundBg("#2563EB", 9)
-            txtRecSub.text = "Saved WAV"
+            stopRecordingIfActive()
             saveWavToMusic()
         }
     }
 
+    private fun stopRecordingIfActive() {
+        if (!isRecording) return
+        isRecording = false
+        nativeSetRecording(false)
+        try { recDrainThread?.join(300) } catch (_: Exception) {}
+        val tail = nativeDrainRecording()
+        for (s in tail) {
+            val v = s.toInt()
+            wavBuffer.write(v and 0xFF)
+            wavBuffer.write((v shr 8) and 0xFF)
+        }
+        recDrainThread = null
+        btnRec.text = "• REC"
+        btnRec.background = roundBg("#2563EB", 10)
+        txtRecSub.text = "WAV Studio"
+    }
+
     private fun saveWavToMusic() {
-        val pcmData: ByteArray
-        synchronized(pcmLock) { pcmData = wavBuffer.toByteArray() }
+        val pcmData = wavBuffer.toByteArray()
         if (pcmData.isEmpty()) return
+        val fs = nativeGetSampleRate().coerceAtLeast(44100)
         val name = "Naat_Studio_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.wav"
         try {
             val values = ContentValues().apply {
@@ -677,14 +677,14 @@ class MainActivity : AppCompatActivity() {
             contentResolver.openOutputStream(uri)?.use { out ->
                 val dos = DataOutputStream(out)
                 val totalDataLen = pcmData.size + 36
-                val byteRate = SAMPLE_RATE * 2 * 2
+                val byteRate = fs * 2 * 2
                 dos.writeBytes("RIFF")
                 dos.writeInt(Integer.reverseBytes(totalDataLen))
                 dos.writeBytes("WAVEfmt ")
                 dos.writeInt(Integer.reverseBytes(16))
                 dos.writeShort(java.lang.Short.reverseBytes(1.toShort()).toInt())
                 dos.writeShort(java.lang.Short.reverseBytes(2.toShort()).toInt())
-                dos.writeInt(Integer.reverseBytes(SAMPLE_RATE))
+                dos.writeInt(Integer.reverseBytes(fs))
                 dos.writeInt(Integer.reverseBytes(byteRate))
                 dos.writeShort(java.lang.Short.reverseBytes(4.toShort()).toInt())
                 dos.writeShort(java.lang.Short.reverseBytes(16.toShort()).toInt())
@@ -696,16 +696,15 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
-    // --- UI HELPERS ---
     private fun addMeterRow(parent: LinearLayout, label: String): List<View> {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(2), 0, dp(2))
         }
         row.addView(TextView(this).apply {
-            text = label; textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD
+            text = label; textSize = 10f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#94A3B8"))
-            layoutParams = LinearLayout.LayoutParams(dp(24), LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(dp(26), LinearLayout.LayoutParams.WRAP_CONTENT)
         })
         val leds = mutableListOf<View>()
         repeat(10) {
@@ -735,20 +734,20 @@ class MainActivity : AppCompatActivity() {
     private fun makeKnobCol(title: String, initVal: String, onChange: (Float) -> Unit): Triple<RotaryKnobView, TextView, LinearLayout> {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f)
         }
         col.addView(TextView(this).apply {
-            text = title; textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD
+            text = title; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#E2E8F0"))
-            setPadding(0, 0, 0, dp(5))
+            setPadding(0, 0, 0, dp(8))
         })
         val knob = RotaryKnobView(this, onChange).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60))
         }
         val valTxt = TextView(this).apply {
-            text = initVal; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+            text = initVal; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#5CC8F8"))
-            setPadding(0, dp(5), 0, 0)
+            setPadding(0, dp(8), 0, 0)
         }
         col.addView(knob); col.addView(valTxt)
         return Triple(knob, valTxt, col)
@@ -758,14 +757,14 @@ class MainActivity : AppCompatActivity() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = if (right) Gravity.END else Gravity.START
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f)
         }
         col.addView(TextView(this).apply {
-            text = title; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+            text = title; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#1E293B"))
         })
         val subTv = TextView(this).apply {
-            text = sub; textSize = 9f; setTextColor(Color.parseColor("#64748B"))
+            text = sub; textSize = 10f; setTextColor(Color.parseColor("#64748B"))
         }
         col.addView(subTv)
         return Pair(col, subTv)
@@ -773,10 +772,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun makePillBtn(label: String, bgHex: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
-            text = label; textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+            text = label; textSize = 12f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE); gravity = Gravity.CENTER
-            background = roundBg(bgHex, 9)
-            setPadding(dp(4), dp(10), dp(4), dp(10))
+            background = roundBg(bgHex, 10)
+            setPadding(dp(4), dp(11), dp(4), dp(11))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
                 leftMargin = dp(4); rightMargin = dp(4)
             }
@@ -786,10 +785,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun makeDockBtn(label: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
-            text = label; textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD
+            text = label; textSize = 10f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#CBD5E1")); gravity = Gravity.CENTER
             background = roundBg("#1E2633", 10)
-            setPadding(dp(2), dp(7), dp(2), dp(7))
+            setPadding(dp(2), dp(8), dp(2), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 leftMargin = dp(2); rightMargin = dp(2)
             }
@@ -801,25 +800,25 @@ class MainActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundBg("#151C26", 10, "#334155", 1)
-            setPadding(dp(10), dp(7), dp(10), dp(7))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(6)
+                bottomMargin = dp(8)
             }
             setOnClickListener { onClick(); showDrawer(drawerHome) }
         }
-        card.addView(TextView(this).apply { text = title; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE) })
-        card.addView(TextView(this).apply { text = sub; textSize = 9.5f; setTextColor(Color.parseColor("#94A3B8")) })
+        card.addView(TextView(this).apply { text = title; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE) })
+        card.addView(TextView(this).apply { text = sub; textSize = 10f; setTextColor(Color.parseColor("#94A3B8")) })
         parent.addView(card)
     }
 
     private fun addSlider(parent: LinearLayout, title: String, initVal: Int, maxVal: Int, onChange: (Int) -> String) {
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val lbl = TextView(this).apply {
-            text = title; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#CBD5E1"))
+            text = title; textSize = 11f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#CBD5E1"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val valTv = TextView(this).apply {
-            text = "$initVal%"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#5CC8F8"))
+            text = "$initVal%"; textSize = 11f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#5CC8F8"))
         }
         row.addView(lbl); row.addView(valTv)
         parent.addView(row)
@@ -834,13 +833,12 @@ class MainActivity : AppCompatActivity() {
         parent.addView(sb)
     }
 
-    // Custom Cyan Rotary Knob
     class RotaryKnobView(ctx: Context, private val onChange: (Float) -> Unit) : View(ctx) {
         private var norm = 0.5f
         private var startY = 0f
         private var startNorm = 0.5f
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#243040") }
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#47C1F7") }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#5CC8F8") }
         private val ptrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#0F172A"); strokeWidth = 7f; strokeCap = Paint.Cap.ROUND
         }
@@ -854,13 +852,13 @@ class MainActivity : AppCompatActivity() {
             val cx = width / 2f; val cy = height / 2f
             val r = minOf(cx, cy) - 2f
             canvas.drawCircle(cx, cy, r, ringPaint)
-            canvas.drawCircle(cx, cy, r * 0.84f, fillPaint)
+            canvas.drawCircle(cx, cy, r * 0.86f, fillPaint)
             val angleDeg = -225f + norm * 270f
             val rad = Math.toRadians(angleDeg.toDouble())
-            val x1 = cx + (r * 0.28f) * cos(rad).toFloat()
-            val y1 = cy + (r * 0.28f) * sin(rad).toFloat()
-            val x2 = cx + (r * 0.74f) * cos(rad).toFloat()
-            val y2 = cy + (r * 0.74f) * sin(rad).toFloat()
+            val x1 = cx + (r * 0.25f) * cos(rad).toFloat()
+            val y1 = cy + (r * 0.25f) * sin(rad).toFloat()
+            val x2 = cx + (r * 0.78f) * cos(rad).toFloat()
+            val y2 = cy + (r * 0.78f) * sin(rad).toFloat()
             canvas.drawLine(x1, y1, x2, y2, ptrPaint)
         }
 
@@ -881,6 +879,61 @@ class MainActivity : AppCompatActivity() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     parent.requestDisallowInterceptTouchEvent(false)
                 }
+            }
+            return super.onTouchEvent(event)
+        }
+    }
+
+    class ModeRingKnobView(ctx: Context, private val onModeSelected: (Int) -> Unit) : View(ctx) {
+        private var modeIndex = 2
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#243040") }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#5CC8F8") }
+        private val ptrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A"); strokeWidth = 6f; strokeCap = Paint.Cap.ROUND
+        }
+        private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            textSize = 20f
+        }
+        private val angles = floatArrayOf(135f, 180f, 220f, 255f, 285f, 320f, 0f, 45f)
+
+        fun setModeIndex(idx: Int) {
+            modeIndex = idx.coerceIn(0, 7)
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val cx = width / 2f
+            val cy = height / 2f + 6f
+            val knobR = minOf(width, height) * 0.29f
+            val labelR = knobR + 24f
+
+            txtPaint.textSize = width * 0.088f
+            for (i in 0 until 8) {
+                val rad = Math.toRadians(angles[i].toDouble())
+                val lx = cx + labelR * cos(rad).toFloat()
+                val ly = cy + labelR * sin(rad).toFloat() + (txtPaint.textSize * 0.35f)
+                txtPaint.color = if (i == modeIndex) Color.parseColor("#5CC8F8") else Color.parseColor("#94A3B8")
+                canvas.drawText(MODE_LABELS[i], lx, ly, txtPaint)
+            }
+
+            canvas.drawCircle(cx, cy, knobR, ringPaint)
+            canvas.drawCircle(cx, cy, knobR * 0.85f, fillPaint)
+            val rad = Math.toRadians(angles[modeIndex].toDouble())
+            val x1 = cx + (knobR * 0.2f) * cos(rad).toFloat()
+            val y1 = cy + (knobR * 0.2f) * sin(rad).toFloat()
+            val x2 = cx + (knobR * 0.78f) * cos(rad).toFloat()
+            val y2 = cy + (knobR * 0.78f) * sin(rad).toFloat()
+            canvas.drawLine(x1, y1, x2, y2, ptrPaint)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (event.action == MotionEvent.ACTION_DOWN) {
+                modeIndex = (modeIndex + 1) % 8
+                invalidate()
+                onModeSelected(modeIndex)
+                return true
             }
             return super.onTouchEvent(event)
         }
