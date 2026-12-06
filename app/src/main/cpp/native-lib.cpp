@@ -9,6 +9,7 @@
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr int kMaxDelaySamples = 96000 * 4;
+static constexpr int kShortDelaySamples = 96000 / 2;
 static constexpr int kRecRingSize = 262144;
 
 static inline float clampf(float v, float lo, float hi) {
@@ -108,20 +109,21 @@ public:
     std::atomic<float> reverbMix{0.32f};
     std::atomic<float> reverbDecay{0.82f};
     std::atomic<float> reverbDamp{0.35f};
-    std::atomic<float> micGain{2.2f};       // Dynamic mic clean preamp boost
-    std::atomic<float> gateThresh{0.0025f}; // Soft expander threshold
+    std::atomic<float> micGain{2.4f};
+    std::atomic<float> gateThresh{0.0025f};
     std::atomic<float> masterGain{1.0f};
+    std::atomic<float> shortMs{110.f};    // S100 Short Body Echo Time (70-180ms)
+    std::atomic<float> shortMix{0.38f};   // S100 Short Body Echo Mix
     std::atomic<bool> pingPong{true};
     std::atomic<bool> hold{false};
-    std::atomic<bool> pakistaniMode{false}; // false = BOSS DD, true = Pakistani Echo
-    std::atomic<int> pakStyle{0};           // 0 = Owais Raza, 1 = Hafiz Tahir, 2 = Zohaib Ashrafi
-    std::atomic<bool> autoBeat{false};      // Auto-beat tempo lock for Naat
+    std::atomic<bool> pakistaniMode{false};
+    std::atomic<bool> autoBeat{false};
     std::atomic<bool> bypass{false};
     std::atomic<bool> clearRequested{false};
 
     std::atomic<float> inMeter{0.f};
     std::atomic<float> outMeter{0.f};
-    std::atomic<float> detectedDelayMs{380.f};
+    std::atomic<float> detectedDelayMs{420.f};
 
     // Lock-free WAV recording ring buffer
     std::atomic<bool> recording{false};
@@ -134,23 +136,28 @@ public:
     float sEchoLevel = 0.55f;
     float sFeedback = 0.48f;
     float sDelaySamples = 48000.f * 0.38f;
+    float sShortSamples = 48000.f * 0.110f;
     float sReverbMix = 0.32f;
 
-    // Clean vocal & echo filters (removes hiss without colouring original voice)
-    Biquad rumbleHpf, hissLpf, echoToneL, echoToneR;
-    int lastPakToneStyle = -1;
+    // Clean vocal & S100 dual-echo filters
+    Biquad rumbleHpf, hissLpf, ddToneL, ddToneR, s100LongL, s100LongR, s100ShortL, s100ShortR;
     float rmsEnv = 0.f;
     float expGain = 1.f;
 
-    // Auto-beat onset detector state
+    // Auto-tempo onset detector
     float beatFastEnv = 0.f;
     float beatSlowEnv = 0.f;
     int samplesSinceOnset = 0;
-    float onsetIntervals[4] = {380.f, 380.f, 380.f, 380.f};
+    float onsetIntervals[4] = {420.f, 420.f, 420.f, 420.f};
     int onsetIdx = 0;
 
+    // Long Background Delay Buffers
     std::vector<float> delayBufL, delayBufR;
     int writeIdx = 0;
+
+    // Short S100 Foreground Body Delay Buffers
+    std::vector<float> shortBufL, shortBufR;
+    int shortWriteIdx = 0;
 
     CombFilter combL[4], combR[4];
     AllPassFilter apL[2], apR[2];
@@ -158,15 +165,31 @@ public:
     void initDsp(float fs) {
         sampleRate = fs > 8000.f ? fs : 48000.f;
         activeSampleRate.store((int)sampleRate);
+
         delayBufL.assign(kMaxDelaySamples, 0.f);
         delayBufR.assign(kMaxDelaySamples, 0.f);
         writeIdx = 0;
-        sDelaySamples = sampleRate * (delayMs.load() * 0.001f);
 
-        // 80Hz sub-rumble cut + 8.5kHz clean hiss cut (keeps 100% original voice natural)
+        shortBufL.assign(kShortDelaySamples, 0.f);
+        shortBufR.assign(kShortDelaySamples, 0.f);
+        shortWriteIdx = 0;
+
+        sDelaySamples = sampleRate * (delayMs.load() * 0.001f);
+        sShortSamples = sampleRate * (shortMs.load() * 0.001f);
+
         rumbleHpf.setHighPass(sampleRate, 80.f, 0.707f);
         hissLpf.setLowPass(sampleRate, 8500.f, 0.707f);
-        updateEchoTone(false, 0);
+
+        // BOSS DD clean digital echo tone
+        ddToneL.setLowPass(sampleRate, 5200.f, 0.707f);
+        ddToneR.setLowPass(sampleRate, 5200.f, 0.707f);
+
+        // S100 Authentic Pakistani Echo tones:
+        // Short body echo: warm & clear (4.2kHz), Long floating background: smooth silky (3.0kHz)
+        s100ShortL.setLowPass(sampleRate, 4200.f, 0.707f);
+        s100ShortR.setLowPass(sampleRate, 4200.f, 0.707f);
+        s100LongL.setLowPass(sampleRate, 3000.f, 0.707f);
+        s100LongR.setLowPass(sampleRate, 3000.f, 0.707f);
 
         float scale = sampleRate / 48000.f;
         const int cL[4] = {1557, 1617, 1491, 1422};
@@ -181,26 +204,11 @@ public:
         apR[1].init((int)(579 * scale));
     }
 
-    void updateEchoTone(bool isPak, int style) {
-        int key = isPak ? (10 + style) : 0;
-        if (key == lastPakToneStyle) return;
-        lastPakToneStyle = key;
-
-        float cutoff = 5200.f; // Clean BOSS DD default
-        if (isPak) {
-            if (style == 0) cutoff = 2900.f;      // Owais Raza Qadri: warm deep repeats
-            else if (style == 1) cutoff = 4400.f; // Hafiz Tahir Qadri: crisp punchy repeats
-            else cutoff = 3400.f;                 // Zohaib Ashrafi: soulful smooth repeats
-        }
-        echoToneL.setLowPass(sampleRate, cutoff, 0.707f);
-        echoToneR.setLowPass(sampleRate, cutoff, 0.707f);
-    }
-
-    inline float readDelay(const std::vector<float>& buf, float delaySamples) {
-        float readPos = (float)writeIdx - delaySamples;
-        while (readPos < 0.f) readPos += (float)kMaxDelaySamples;
-        int idx0 = (int)readPos % kMaxDelaySamples;
-        int idx1 = (idx0 + 1) % kMaxDelaySamples;
+    inline float readDelay(const std::vector<float>& buf, int wIdx, int bufSize, float delaySamples) {
+        float readPos = (float)wIdx - delaySamples;
+        while (readPos < 0.f) readPos += (float)bufSize;
+        int idx0 = (int)readPos % bufSize;
+        int idx1 = (idx0 + 1) % bufSize;
         float frac = readPos - floorf(readPos);
         return buf[idx0] * (1.f - frac) + buf[idx1] * frac;
     }
@@ -216,19 +224,21 @@ public:
         if (clearRequested.exchange(false)) {
             std::fill(delayBufL.begin(), delayBufL.end(), 0.f);
             std::fill(delayBufR.begin(), delayBufR.end(), 0.f);
+            std::fill(shortBufL.begin(), shortBufL.end(), 0.f);
+            std::fill(shortBufR.begin(), shortBufR.end(), 0.f);
         }
 
         const bool isPak = pakistaniMode.load();
-        const int pStyle = pakStyle.load();
         const bool isAutoBeat = isPak && autoBeat.load();
-        updateEchoTone(isPak, pStyle);
 
         const float targetEcho = bypass.load() ? 0.f : echoLevel.load();
         const float targetFb = hold.load() ? 0.92f : std::min(0.86f, feedback.load());
         const float activeMs = isAutoBeat ? detectedDelayMs.load() : delayMs.load();
         const float targetDelaySamp = clampf(activeMs * 0.001f * sampleRate, 480.f, (float)(kMaxDelaySamples - 16));
+        const float targetShortSamp = clampf(shortMs.load() * 0.001f * sampleRate, 480.f, (float)(kShortDelaySamples - 16));
+        const float sMix = clampf(shortMix.load(), 0.f, 0.80f);
         const float targetRevMix = bypass.load() ? 0.f : reverbMix.load();
-        const float revFb = clampf(reverbDecay.load(), 0.45f, 0.90f);
+        const float revFb = clampf(reverbDecay.load(), 0.45f, 0.91f);
         const float revDamp = clampf(reverbDamp.load(), 0.1f, 0.70f);
         const float mPreamp = clampf(micGain.load(), 0.5f, 6.0f);
         const float gThresh = gateThresh.load();
@@ -243,83 +253,97 @@ public:
             sEchoLevel += (targetEcho - sEchoLevel) * 0.002f;
             sFeedback += (targetFb - sFeedback) * 0.002f;
             sDelaySamples += (targetDelaySamp - sDelaySamples) * (isAutoBeat ? 0.0002f : 0.0008f);
+            sShortSamples += (targetShortSamp - sShortSamples) * 0.001f;
             sReverbMix += (targetRevMix - sReverbMix) * 0.002f;
 
-            // 1. Clean Dynamic Mic Preamp + Hiss & Rumble Removal (100% natural voice)
+            // 1. Clean Dynamic Mic Preamp + Hiss & Rumble Removal
             float raw = inMono[i] * mPreamp;
             float clean = hissLpf.process(rumbleHpf.process(raw));
             float absX = fabsf(clean);
             if (absX > peakIn) peakIn = absX;
 
-            // 2. Smooth Soft-Expander (no sudden hiss pumping when speaking!)
+            // 2. Smooth Soft-Expander (zero hiss pumping)
             rmsEnv += (absX - rmsEnv) * (absX > rmsEnv ? 0.04f : 0.0015f);
             float targetExp = 1.f;
             if (gThresh > 0.0001f && rmsEnv < gThresh) {
                 float ratio = rmsEnv / gThresh;
-                targetExp = ratio * ratio; // Smooth quadratic downward expansion
+                targetExp = ratio * ratio;
             }
             expGain += (targetExp - expGain) * (targetExp > expGain ? 0.015f : 0.0006f);
             float dry = clean * expGain;
 
-            // 3. Auto-Beat Tempo Detection for Pakistani Naat Mode
+            // 3. Auto-Tempo Detection (when ON in S100 Pakistani Echo)
             if (isAutoBeat) {
                 samplesSinceOnset++;
                 beatFastEnv += (absX - beatFastEnv) * (absX > beatFastEnv ? 0.08f : 0.004f);
                 beatSlowEnv += (absX - beatSlowEnv) * 0.0005f;
-                int minSamples = (int)(sampleRate * 0.26f); // 260ms min
-                int maxSamples = (int)(sampleRate * 0.65f); // 650ms max
+                int minSamples = (int)(sampleRate * 0.28f);
+                int maxSamples = (int)(sampleRate * 0.65f);
                 if (samplesSinceOnset > minSamples && beatFastEnv > (beatSlowEnv * 1.85f + 0.03f)) {
                     if (samplesSinceOnset < maxSamples) {
                         float ms = (samplesSinceOnset * 1000.f) / sampleRate;
                         onsetIntervals[onsetIdx] = ms;
                         onsetIdx = (onsetIdx + 1) & 3;
                         float avgMs = (onsetIntervals[0] + onsetIntervals[1] + onsetIntervals[2] + onsetIntervals[3]) * 0.25f;
-                        detectedDelayMs.store(clampf(avgMs, 260.f, 600.f));
+                        detectedDelayMs.store(clampf(avgMs, 280.f, 600.f));
                     }
                     samplesSinceOnset = 0;
                 }
             }
 
-            // 4. Echo Engine: BOSS DD Mode vs Pakistani Naat Echo Mode
-            float dL = 0.f, dR = 0.f;
+            float echoOutL = 0.f, echoOutR = 0.f;
+
             if (!isPak) {
-                // 100% Classic BOSS DD Stereo / Ping-Pong Delay
-                dL = readDelay(delayBufL, sDelaySamples);
-                dR = readDelay(delayBufR, isPingPong ? sDelaySamples : sDelaySamples * 0.5f);
-            } else {
-                // Pakistani Naat Signature Multi-Tap Echo
-                if (pStyle == 0) {
-                    // Owais Raza Qadri: Main deep repeat + subtle 0.5x warm pre-tap
-                    dL = readDelay(delayBufL, sDelaySamples) * 0.85f + readDelay(delayBufL, sDelaySamples * 0.5f) * 0.22f;
-                    dR = readDelay(delayBufR, sDelaySamples) * 0.85f + readDelay(delayBufR, sDelaySamples * 0.5f) * 0.22f;
-                } else if (pStyle == 1) {
-                    // Hafiz Tahir Qadri: Tight, crisp rhythmic stereo delay
-                    dL = readDelay(delayBufL, sDelaySamples);
-                    dR = readDelay(delayBufR, sDelaySamples);
+                // --- ENGINE 1: 100% CLASSIC BOSS DD STEREO / PING-PONG ---
+                float dL = readDelay(delayBufL, writeIdx, kMaxDelaySamples, sDelaySamples);
+                float dR = readDelay(delayBufR, writeIdx, kMaxDelaySamples, isPingPong ? sDelaySamples : sDelaySamples * 0.5f);
+                float warmL = ddToneL.process(dL);
+                float warmR = ddToneR.process(dR);
+
+                if (isPingPong) {
+                    delayBufL[writeIdx] = dry + warmR * sFeedback;
+                    delayBufR[writeIdx] = warmL * sFeedback;
                 } else {
-                    // Zohaib Ashrafi: Wide soulful dotted-feel stereo flow
-                    dL = readDelay(delayBufL, sDelaySamples);
-                    dR = readDelay(delayBufR, sDelaySamples * 0.75f);
+                    delayBufL[writeIdx] = dry + warmL * sFeedback;
+                    delayBufR[writeIdx] = dry + warmR * sFeedback;
                 }
-            }
-
-            float warmL = echoToneL.process(dL);
-            float warmR = echoToneR.process(dR);
-
-            if (isPingPong) {
-                delayBufL[writeIdx] = dry + warmR * sFeedback;
-                delayBufR[writeIdx] = warmL * sFeedback;
+                echoOutL = warmL * sEchoLevel;
+                echoOutR = warmR * sEchoLevel;
             } else {
-                delayBufL[writeIdx] = dry + warmL * sFeedback;
-                delayBufR[writeIdx] = dry + warmR * sFeedback;
+                // --- ENGINE 2: 100% AUTHENTIC S100 PAKISTANI DUAL ECHO (SHORT BODY + LONG FLOATING) ---
+                // A) Short Foreground Body Echo (S100 slap/doubler thickening)
+                float sL = readDelay(shortBufL, shortWriteIdx, kShortDelaySamples, sShortSamples);
+                float sR = readDelay(shortBufR, shortWriteIdx, kShortDelaySamples, sShortSamples * 1.12f);
+                float swL = s100ShortL.process(sL);
+                float swR = s100ShortR.process(sR);
+                shortBufL[shortWriteIdx] = dry + swL * 0.25f;
+                shortBufR[shortWriteIdx] = dry + swR * 0.25f;
+
+                // B) Long Background Floating Echo (S100 deep smooth stereo tail)
+                float lL = readDelay(delayBufL, writeIdx, kMaxDelaySamples, sDelaySamples);
+                float lR = readDelay(delayBufR, writeIdx, kMaxDelaySamples, isPingPong ? sDelaySamples : sDelaySamples * 0.85f);
+                float lwL = s100LongL.process(lL);
+                float lwR = s100LongR.process(lR);
+
+                // S100 signature: feed vocal + touch of short echo into long echo
+                float longIn = dry + (swL + swR) * 0.15f;
+                if (isPingPong) {
+                    delayBufL[writeIdx] = longIn + lwR * sFeedback;
+                    delayBufR[writeIdx] = lwL * sFeedback;
+                } else {
+                    delayBufL[writeIdx] = longIn + lwL * sFeedback;
+                    delayBufR[writeIdx] = longIn + lwR * sFeedback;
+                }
+
+                echoOutL = (swL * sMix + lwL * 0.92f) * sEchoLevel;
+                echoOutR = (swR * sMix + lwR * 0.92f) * sEchoLevel;
             }
+
             if (++writeIdx >= kMaxDelaySamples) writeIdx = 0;
+            if (++shortWriteIdx >= kShortDelaySamples) shortWriteIdx = 0;
 
-            float echoOutL = warmL * sEchoLevel;
-            float echoOutR = warmR * sEchoLevel;
-
-            // 5. Studio Hall Reverb
-            float revIn = (dry + (echoOutL + echoOutR) * 0.22f) * 0.30f;
+            // Studio Hall Reverb Bed (blends S100 short + long seamlessly)
+            float revIn = (dry + (echoOutL + echoOutR) * (isPak ? 0.30f : 0.22f)) * 0.32f;
             float rL = 0.f, rR = 0.f;
             for (int c = 0; c < 4; ++c) {
                 rL += combL[c].process(revIn, revFb, revDamp);
@@ -328,7 +352,7 @@ public:
             rL = apL[1].process(apL[0].process(rL * 0.25f));
             rR = apR[1].process(apR[0].process(rR * 0.25f));
 
-            // 6. Live Clean Output
+            // Live Clean Output
             float liveL = cleanLimiter((dry + echoOutL + rL * sReverbMix) * mGain);
             float liveR = cleanLimiter((dry + echoOutR + rR * sReverbMix) * mGain);
 
@@ -338,7 +362,7 @@ public:
             outStereo[i * 2] = liveL;
             outStereo[i * 2 + 1] = liveR;
 
-            // 7. Loud, Clean, Original-Tone WAV Recording
+            // Loud & Clear WAV Recording
             if (isRec) {
                 float rawPeak = std::max(fabsf(liveL), fabsf(liveR));
                 float targetRecGain = (rawPeak > 0.015f) ? clampf(0.80f / rawPeak, 1.2f, 3.2f) : 2.2f;
@@ -487,8 +511,9 @@ Java_com_qadri_ddm_MainActivity_nativeSetParams(
         jfloat echoLevel, jfloat feedback, jfloat delayMs,
         jfloat reverbMix, jfloat reverbDecay, jfloat reverbDamp,
         jfloat micGain, jfloat gateThresh, jfloat masterGain,
+        jfloat shortMs, jfloat shortMix,
         jboolean pingPong, jboolean hold, jboolean pakistaniMode,
-        jint pakStyle, jboolean autoBeat, jboolean bypass) {
+        jboolean autoBeat, jboolean bypass) {
     gEngine.echoLevel.store(echoLevel);
     gEngine.feedback.store(feedback);
     gEngine.delayMs.store(delayMs);
@@ -498,10 +523,11 @@ Java_com_qadri_ddm_MainActivity_nativeSetParams(
     gEngine.micGain.store(micGain);
     gEngine.gateThresh.store(gateThresh);
     gEngine.masterGain.store(masterGain);
+    gEngine.shortMs.store(shortMs);
+    gEngine.shortMix.store(shortMix);
     gEngine.pingPong.store(pingPong);
     gEngine.hold.store(hold);
     gEngine.pakistaniMode.store(pakistaniMode);
-    gEngine.pakStyle.store(pakStyle);
     gEngine.autoBeat.store(autoBeat);
     gEngine.bypass.store(bypass);
 }
