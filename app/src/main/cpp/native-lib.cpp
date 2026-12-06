@@ -10,6 +10,7 @@
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr int kMaxDelaySamples = 96000 * 4;
 static constexpr int kShortDelaySamples = 96000 / 2;
+static constexpr int kPreDelaySamples = 8192;
 static constexpr int kRecRingSize = 262144;
 
 static inline float clampf(float v, float lo, float hi) {
@@ -42,6 +43,19 @@ struct Biquad {
         b2 = ((1.f - cosw) * 0.5f) / a0;
         a1 = (-2.f * cosw) / a0;
         a2 = (1.f - alpha) / a0;
+    }
+
+    void setPeaking(float fs, float freq, float q, float gainDb) {
+        float A = powf(10.f, gainDb / 40.f);
+        float w0 = 2.f * kPi * freq / fs;
+        float cosw = cosf(w0), sinw = sinf(w0);
+        float alpha = sinw / (2.f * q);
+        float a0 = 1.f + alpha / A;
+        b0 = (1.f + alpha * A) / a0;
+        b1 = (-2.f * cosw) / a0;
+        b2 = (1.f - alpha * A) / a0;
+        a1 = (-2.f * cosw) / a0;
+        a2 = (1.f - alpha / A) / a0;
     }
 
     inline float process(float x) {
@@ -112,8 +126,8 @@ public:
     std::atomic<float> micGain{2.4f};
     std::atomic<float> gateThresh{0.0025f};
     std::atomic<float> masterGain{1.0f};
-    std::atomic<float> shortMs{110.f};    // S100 Short Body Echo Time (70-180ms)
-    std::atomic<float> shortMix{0.38f};   // S100 Short Body Echo Mix
+    std::atomic<float> shortMs{100.f};
+    std::atomic<float> shortMix{0.36f};
     std::atomic<bool> pingPong{true};
     std::atomic<bool> hold{false};
     std::atomic<bool> pakistaniMode{false};
@@ -123,41 +137,53 @@ public:
 
     std::atomic<float> inMeter{0.f};
     std::atomic<float> outMeter{0.f};
-    std::atomic<float> detectedDelayMs{420.f};
+    std::atomic<float> detectedDelayMs{390.f};
 
     // Lock-free WAV recording ring buffer
     std::atomic<bool> recording{false};
     int16_t recRing[kRecRingSize];
     std::atomic<int> recWrite{0};
     std::atomic<int> recRead{0};
-    float recLevelGain = 2.2f;
+    float recLevelGain = 2.4f;
 
     // Smoothed DSP parameters
     float sEchoLevel = 0.55f;
     float sFeedback = 0.48f;
     float sDelaySamples = 48000.f * 0.38f;
-    float sShortSamples = 48000.f * 0.110f;
+    float sShortSamples = 48000.f * 0.100f;
     float sReverbMix = 0.32f;
 
-    // Clean vocal & S100 dual-echo filters
-    Biquad rumbleHpf, hissLpf, ddToneL, ddToneR, s100LongL, s100LongR, s100ShortL, s100ShortR;
+    // Studio Vocal Clarity Chain (subtle & natural — zero robotic colour)
+    Biquad rumbleHpf, hissLpf, vocalWarm, vocalClarity, vocalDeEss;
+    // Echo Tail Filters (HPF removes bass mud from repeats, LPF keeps repeats silky)
+    Biquad ddToneL, ddToneR;
+    Biquad s100LongHpL, s100LongHpR, s100LongLpL, s100LongLpR;
+    Biquad s100ShortLpL, s100ShortLpR;
+    Biquad revHpf;
+
+    // Dynamics & Studio Ducking envelopes
     float rmsEnv = 0.f;
     float expGain = 1.f;
+    float compEnv = 0.f;
+    float duckEnv = 0.f;
 
     // Auto-tempo onset detector
     float beatFastEnv = 0.f;
     float beatSlowEnv = 0.f;
     int samplesSinceOnset = 0;
-    float onsetIntervals[4] = {420.f, 420.f, 420.f, 420.f};
+    float onsetIntervals[4] = {390.f, 390.f, 390.f, 390.f};
     int onsetIdx = 0;
 
-    // Long Background Delay Buffers
+    // Delay & Pre-Delay Buffers
     std::vector<float> delayBufL, delayBufR;
     int writeIdx = 0;
 
-    // Short S100 Foreground Body Delay Buffers
     std::vector<float> shortBufL, shortBufR;
     int shortWriteIdx = 0;
+
+    float preDelayBuf[kPreDelaySamples];
+    int preDelayIdx = 0;
+    int preDelayLen = 1680; // ~35ms @ 48kHz
 
     CombFilter combL[4], combR[4];
     AllPassFilter apL[2], apR[2];
@@ -174,22 +200,34 @@ public:
         shortBufR.assign(kShortDelaySamples, 0.f);
         shortWriteIdx = 0;
 
+        std::memset(preDelayBuf, 0, sizeof(preDelayBuf));
+        preDelayIdx = 0;
+        preDelayLen = std::clamp((int)(sampleRate * 0.035f), 64, kPreDelaySamples - 4);
+
         sDelaySamples = sampleRate * (delayMs.load() * 0.001f);
         sShortSamples = sampleRate * (shortMs.load() * 0.001f);
 
-        rumbleHpf.setHighPass(sampleRate, 80.f, 0.707f);
-        hissLpf.setLowPass(sampleRate, 8500.f, 0.707f);
+        // 1. Clean Studio Vocal Chain (Natural, clear, upfront)
+        rumbleHpf.setHighPass(sampleRate, 85.f, 0.707f);
+        hissLpf.setLowPass(sampleRate, 9500.f, 0.707f);
+        vocalWarm.setPeaking(sampleRate, 220.f, 1.0f, 1.5f);      // Gentle chest warmth
+        vocalClarity.setPeaking(sampleRate, 3100.f, 1.2f, 2.0f);  // Crisp word clarity
+        vocalDeEss.setPeaking(sampleRate, 6600.f, 2.5f, -2.5f);   // Smooth 'S/Sh' control
 
-        // BOSS DD clean digital echo tone
+        // 2. BOSS DD Tone
         ddToneL.setLowPass(sampleRate, 5200.f, 0.707f);
         ddToneR.setLowPass(sampleRate, 5200.f, 0.707f);
 
-        // S100 Authentic Pakistani Echo tones:
-        // Short body echo: warm & clear (4.2kHz), Long floating background: smooth silky (3.0kHz)
-        s100ShortL.setLowPass(sampleRate, 4200.f, 0.707f);
-        s100ShortR.setLowPass(sampleRate, 4200.f, 0.707f);
-        s100LongL.setLowPass(sampleRate, 3000.f, 0.707f);
-        s100LongR.setLowPass(sampleRate, 3000.f, 0.707f);
+        // 3. Owais Raza / S100 Studio Echo Band-Pass (Zero muddy bass buildup in repeats!)
+        s100ShortLpL.setLowPass(sampleRate, 4600.f, 0.707f);
+        s100ShortLpR.setLowPass(sampleRate, 4600.f, 0.707f);
+        s100LongHpL.setHighPass(sampleRate, 240.f, 0.707f);
+        s100LongHpR.setHighPass(sampleRate, 240.f, 0.707f);
+        s100LongLpL.setLowPass(sampleRate, 3600.f, 0.707f);
+        s100LongLpR.setLowPass(sampleRate, 3600.f, 0.707f);
+
+        // 4. Clean Reverb HPF (keeps hall reverb airy, never boomy)
+        revHpf.setHighPass(sampleRate, 260.f, 0.707f);
 
         float scale = sampleRate / 48000.f;
         const int cL[4] = {1557, 1617, 1491, 1422};
@@ -215,9 +253,9 @@ public:
 
     static inline float cleanLimiter(float x) {
         float ax = fabsf(x);
-        if (ax <= 0.85f) return x;
+        if (ax <= 0.86f) return x;
         float sign = (x >= 0.f) ? 1.f : -1.f;
-        return sign * (0.85f + 0.14f * tanhf((ax - 0.85f) / 0.14f));
+        return sign * (0.86f + 0.13f * tanhf((ax - 0.86f) / 0.13f));
     }
 
     void processBlock(const float* inMono, float* outStereo, int frames) {
@@ -226,20 +264,21 @@ public:
             std::fill(delayBufR.begin(), delayBufR.end(), 0.f);
             std::fill(shortBufL.begin(), shortBufL.end(), 0.f);
             std::fill(shortBufR.begin(), shortBufR.end(), 0.f);
+            std::memset(preDelayBuf, 0, sizeof(preDelayBuf));
         }
 
         const bool isPak = pakistaniMode.load();
         const bool isAutoBeat = isPak && autoBeat.load();
 
         const float targetEcho = bypass.load() ? 0.f : echoLevel.load();
-        const float targetFb = hold.load() ? 0.92f : std::min(0.86f, feedback.load());
+        const float targetFb = hold.load() ? 0.92f : std::min(0.84f, feedback.load());
         const float activeMs = isAutoBeat ? detectedDelayMs.load() : delayMs.load();
         const float targetDelaySamp = clampf(activeMs * 0.001f * sampleRate, 480.f, (float)(kMaxDelaySamples - 16));
         const float targetShortSamp = clampf(shortMs.load() * 0.001f * sampleRate, 480.f, (float)(kShortDelaySamples - 16));
         const float sMix = clampf(shortMix.load(), 0.f, 0.80f);
         const float targetRevMix = bypass.load() ? 0.f : reverbMix.load();
-        const float revFb = clampf(reverbDecay.load(), 0.45f, 0.91f);
-        const float revDamp = clampf(reverbDamp.load(), 0.1f, 0.70f);
+        const float revFb = clampf(reverbDecay.load(), 0.45f, 0.90f);
+        const float revDamp = clampf(reverbDamp.load(), 0.12f, 0.65f);
         const float mPreamp = clampf(micGain.load(), 0.5f, 6.0f);
         const float gThresh = gateThresh.load();
         const float mGain = masterGain.load();
@@ -256,13 +295,13 @@ public:
             sShortSamples += (targetShortSamp - sShortSamples) * 0.001f;
             sReverbMix += (targetRevMix - sReverbMix) * 0.002f;
 
-            // 1. Clean Dynamic Mic Preamp + Hiss & Rumble Removal
+            // 1. Clean Dynamic Mic Preamp + Rumble/Hiss Cut
             float raw = inMono[i] * mPreamp;
             float clean = hissLpf.process(rumbleHpf.process(raw));
             float absX = fabsf(clean);
             if (absX > peakIn) peakIn = absX;
 
-            // 2. Smooth Soft-Expander (zero hiss pumping)
+            // 2. Smooth Soft-Expander (eliminates room hiss between phrases without pumping)
             rmsEnv += (absX - rmsEnv) * (absX > rmsEnv ? 0.04f : 0.0015f);
             float targetExp = 1.f;
             if (gThresh > 0.0001f && rmsEnv < gThresh) {
@@ -270,9 +309,23 @@ public:
                 targetExp = ratio * ratio;
             }
             expGain += (targetExp - expGain) * (targetExp > expGain ? 0.015f : 0.0006f);
-            float dry = clean * expGain;
+            float gated = clean * expGain;
 
-            // 3. Auto-Tempo Detection (when ON in S100 Pakistani Echo)
+            // 3. Subtle Studio Vocal Polish + Smooth Soft-Knee Compressor
+            float v = vocalDeEss.process(vocalClarity.process(vocalWarm.process(gated)));
+            float absV = fabsf(v);
+            compEnv += (absV - compEnv) * (absV > compEnv ? 0.012f : 0.0012f);
+            float compGain = 1.f;
+            if (compEnv > 0.22f) {
+                compGain = powf(compEnv / 0.22f, -0.52f); // Gentle ~2.1:1 studio vocal leveling
+            }
+            float dry = v * compGain;
+
+            // 4. Studio Sidechain Ducking (keeps words 100% clear while reciting, blooms echo on pauses!)
+            duckEnv += (fabsf(dry) - duckEnv) * (fabsf(dry) > duckEnv ? 0.015f : 0.0004f);
+            float duckMult = 1.f - clampf(duckEnv * 1.4f, 0.f, 0.38f);
+
+            // 5. Auto-Tempo Detection
             if (isAutoBeat) {
                 samplesSinceOnset++;
                 beatFastEnv += (absX - beatFastEnv) * (absX > beatFastEnv ? 0.08f : 0.004f);
@@ -310,51 +363,58 @@ public:
                 echoOutL = warmL * sEchoLevel;
                 echoOutR = warmR * sEchoLevel;
             } else {
-                // --- ENGINE 2: 100% AUTHENTIC S100 PAKISTANI DUAL ECHO (SHORT BODY + LONG FLOATING) ---
-                // A) Short Foreground Body Echo (S100 slap/doubler thickening)
+                // --- ENGINE 2: OWAIS RAZA / S100 STUDIO DUAL ECHO (CLEAN SHORT + DUCKED BAND-PASS LONG) ---
+                // A) Crisp Short Stereo Doubler (adds vocal width & royal body without mud)
                 float sL = readDelay(shortBufL, shortWriteIdx, kShortDelaySamples, sShortSamples);
-                float sR = readDelay(shortBufR, shortWriteIdx, kShortDelaySamples, sShortSamples * 1.12f);
-                float swL = s100ShortL.process(sL);
-                float swR = s100ShortR.process(sR);
-                shortBufL[shortWriteIdx] = dry + swL * 0.25f;
-                shortBufR[shortWriteIdx] = dry + swR * 0.25f;
+                float sR = readDelay(shortBufR, shortWriteIdx, kShortDelaySamples, sShortSamples * 1.14f);
+                float swL = s100ShortLpL.process(sL);
+                float swR = s100ShortLpR.process(sR);
+                shortBufL[shortWriteIdx] = dry + swL * 0.16f;
+                shortBufR[shortWriteIdx] = dry + swR * 0.16f;
 
-                // B) Long Background Floating Echo (S100 deep smooth stereo tail)
+                // B) Clean Band-Passed Long Studio Echo (240Hz-3.6kHz so repeats stay crystal clear)
                 float lL = readDelay(delayBufL, writeIdx, kMaxDelaySamples, sDelaySamples);
-                float lR = readDelay(delayBufR, writeIdx, kMaxDelaySamples, isPingPong ? sDelaySamples : sDelaySamples * 0.85f);
-                float lwL = s100LongL.process(lL);
-                float lwR = s100LongR.process(lR);
+                float lR = readDelay(delayBufR, writeIdx, kMaxDelaySamples, isPingPong ? sDelaySamples : sDelaySamples * 0.92f);
+                float lwL = s100LongLpL.process(s100LongHpL.process(lL));
+                float lwR = s100LongLpR.process(s100LongHpR.process(lR));
 
-                // S100 signature: feed vocal + touch of short echo into long echo
-                float longIn = dry + (swL + swR) * 0.15f;
                 if (isPingPong) {
-                    delayBufL[writeIdx] = longIn + lwR * sFeedback;
+                    delayBufL[writeIdx] = dry + lwR * sFeedback;
                     delayBufR[writeIdx] = lwL * sFeedback;
                 } else {
-                    delayBufL[writeIdx] = longIn + lwL * sFeedback;
-                    delayBufR[writeIdx] = longIn + lwR * sFeedback;
+                    delayBufL[writeIdx] = dry + lwL * sFeedback;
+                    delayBufR[writeIdx] = dry + lwR * sFeedback;
                 }
 
-                echoOutL = (swL * sMix + lwL * 0.92f) * sEchoLevel;
-                echoOutR = (swR * sMix + lwR * 0.92f) * sEchoLevel;
+                // Short body stays steady; Long repeats gently duck while speaking and bloom on pauses
+                echoOutL = (swL * sMix * 0.65f + lwL * duckMult * 0.92f) * sEchoLevel;
+                echoOutR = (swR * sMix * 0.65f + lwR * duckMult * 0.92f) * sEchoLevel;
             }
 
             if (++writeIdx >= kMaxDelaySamples) writeIdx = 0;
             if (++shortWriteIdx >= kShortDelaySamples) shortWriteIdx = 0;
 
-            // Studio Hall Reverb Bed (blends S100 short + long seamlessly)
-            float revIn = (dry + (echoOutL + echoOutR) * (isPak ? 0.30f : 0.22f)) * 0.32f;
+            // 6. 35ms Pre-Delay Studio Hall Reverb (separates voice from hall tail for crisp clarity)
+            float revFeed = revHpf.process((dry + (echoOutL + echoOutR) * 0.25f) * 0.30f);
+            int pdReadIdx = preDelayIdx - preDelayLen;
+            if (pdReadIdx < 0) pdReadIdx += kPreDelaySamples;
+            float preDelayed = preDelayBuf[pdReadIdx];
+            preDelayBuf[preDelayIdx] = revFeed;
+            if (++preDelayIdx >= kPreDelaySamples) preDelayIdx = 0;
+
             float rL = 0.f, rR = 0.f;
             for (int c = 0; c < 4; ++c) {
-                rL += combL[c].process(revIn, revFb, revDamp);
-                rR += combR[c].process(revIn, revFb, revDamp);
+                rL += combL[c].process(preDelayed, revFb, revDamp);
+                rR += combR[c].process(preDelayed, revFb, revDamp);
             }
             rL = apL[1].process(apL[0].process(rL * 0.25f));
             rR = apR[1].process(apR[0].process(rR * 0.25f));
 
-            // Live Clean Output
-            float liveL = cleanLimiter((dry + echoOutL + rL * sReverbMix) * mGain);
-            float liveR = cleanLimiter((dry + echoOutR + rR * sReverbMix) * mGain);
+            float revScale = isPak ? (sReverbMix * duckMult) : sReverbMix;
+
+            // 7. Live Crystal-Clear Output
+            float liveL = cleanLimiter((dry + echoOutL + rL * revScale) * mGain);
+            float liveR = cleanLimiter((dry + echoOutR + rR * revScale) * mGain);
 
             float absO = std::max(fabsf(liveL), fabsf(liveR));
             if (absO > peakOut) peakOut = absO;
@@ -362,11 +422,11 @@ public:
             outStereo[i * 2] = liveL;
             outStereo[i * 2 + 1] = liveR;
 
-            // Loud & Clear WAV Recording
+            // 8. Broadcast-Loud, Crystal-Clear WAV Recording
             if (isRec) {
                 float rawPeak = std::max(fabsf(liveL), fabsf(liveR));
-                float targetRecGain = (rawPeak > 0.015f) ? clampf(0.80f / rawPeak, 1.2f, 3.2f) : 2.2f;
-                recLevelGain += (targetRecGain - recLevelGain) * (targetRecGain < recLevelGain ? 0.02f : 0.0005f);
+                float targetRecGain = (rawPeak > 0.015f) ? clampf(0.84f / rawPeak, 1.3f, 3.6f) : 2.4f;
+                recLevelGain += (targetRecGain - recLevelGain) * (targetRecGain < recLevelGain ? 0.025f : 0.0005f);
 
                 float recL = cleanLimiter(liveL * recLevelGain);
                 float recR = cleanLimiter(liveR * recLevelGain);
@@ -457,7 +517,7 @@ public:
 
         warmupCallbacks = 0;
         lastSample = 0.f;
-        recLevelGain = 2.2f;
+        recLevelGain = 2.4f;
         running.store(true);
         inStream->requestStart();
         outStream->requestStart();
@@ -557,7 +617,7 @@ Java_com_qadri_ddm_MainActivity_nativeSetRecording(JNIEnv*, jobject, jboolean en
     if (enabled) {
         gEngine.recRead.store(0);
         gEngine.recWrite.store(0);
-        gEngine.recLevelGain = 2.2f;
+        gEngine.recLevelGain = 2.4f;
     }
     gEngine.recording.store(enabled);
 }
