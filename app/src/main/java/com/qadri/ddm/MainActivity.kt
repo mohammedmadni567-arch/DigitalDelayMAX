@@ -38,30 +38,32 @@ class MainActivity : AppCompatActivity() {
     private external fun nativeSetParams(
         echoLevel: Float, feedback: Float, delayMs: Float,
         reverbMix: Float, reverbDecay: Float, reverbDamp: Float,
-        eqLowDb: Float, eqPresDb: Float, deEssAmt: Float,
-        gateThresh: Float, masterGain: Float,
-        pingPong: Boolean, hold: Boolean, onlyEcho: Boolean, bypass: Boolean
+        micGain: Float, gateThresh: Float, masterGain: Float,
+        pingPong: Boolean, hold: Boolean, pakistaniMode: Boolean,
+        pakStyle: Int, autoBeat: Boolean, bypass: Boolean
     )
     private external fun nativeClearTails()
     private external fun nativeGetInMeter(): Float
     private external fun nativeGetOutMeter(): Float
+    private external fun nativeGetDetectedDelayMs(): Float
     private external fun nativeSetRecording(enabled: Boolean)
     private external fun nativeDrainRecording(): ShortArray
 
+    // DSP Parameters
     private var echoLevel = 0.55f
     private var feedback = 0.48f
     private var delayMs = 380f
     private var reverbMix = 0.32f
     private var reverbDecay = 0.82f
     private var reverbDamp = 0.35f
-    private var eqLowDb = 2.0f
-    private var eqPresDb = 3.5f
-    private var deEssAmt = 0.65f
-    private var gateThresh = 0.0020f
+    private var micGain = 2.4f
+    private var gateThresh = 0.0025f
     private var masterGain = 1.0f
     private var pingPong = true
     private var hold = false
-    private var onlyEcho = false
+    private var pakistaniMode = false
+    private var pakStyle = 0
+    private var autoBeat = false
     private var bypass = false
     private var screenAlwaysOn = false
     private var modeIdx = 2
@@ -71,6 +73,7 @@ class MainActivity : AppCompatActivity() {
     private var recDrainThread: Thread? = null
     private var wavBuffer = ByteArrayOutputStream()
 
+    // UI References
     private lateinit var inLeds: List<View>
     private lateinit var outLeds: List<View>
     private lateinit var checkLed: View
@@ -88,15 +91,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var txtRecSub: TextView
     private lateinit var btnStereo: TextView
     private lateinit var btnHold: TextView
-    private lateinit var tabDryEcho: TextView
-    private lateinit var tabOnlyEcho: TextView
+    private lateinit var tabBossDd: TextView
+    private lateinit var tabPakEcho: TextView
     private lateinit var btnScreenOn: TextView
     private lateinit var btnTapTempo: TextView
+    private lateinit var btnAutoBeat: TextView
+    private lateinit var btnStyleOwais: TextView
+    private lateinit var btnStyleTahir: TextView
+    private lateinit var btnStyleZohaib: TextView
     private lateinit var drawerContainer: FrameLayout
     private lateinit var drawerHome: LinearLayout
+    private lateinit var drawerPakistani: LinearLayout
     private lateinit var drawerReverb: LinearLayout
     private lateinit var drawerPresets: LinearLayout
-    private lateinit var drawerEq: LinearLayout
     private lateinit var drawerSettings: LinearLayout
 
     private var lastTapTime = 0L
@@ -108,6 +115,12 @@ class MainActivity : AppCompatActivity() {
             val outV = if (isAudioRunning) nativeGetOutMeter() else 0f
             updateLedRow(inLeds, inV)
             updateLedRow(outLeds, outV)
+            if (isAudioRunning && pakistaniMode && autoBeat) {
+                val detMs = nativeGetDetectedDelayMs().toInt().coerceIn(260, 600)
+                val bpm = (60000 / detMs)
+                txtTime.text = "${detMs}ms"
+                btnAutoBeat.text = "AUTO BEAT: ON ($bpm BPM • ${detMs}ms)"
+            }
             uiHandler.postDelayed(this, 45)
         }
     }
@@ -143,9 +156,9 @@ class MainActivity : AppCompatActivity() {
         nativeSetParams(
             echoLevel, feedback, delayMs,
             reverbMix, reverbDecay, reverbDamp,
-            eqLowDb, eqPresDb, deEssAmt,
-            gateThresh, masterGain,
-            pingPong, hold, onlyEcho, bypass
+            micGain, gateThresh, masterGain,
+            pingPong, hold, pakistaniMode,
+            pakStyle, autoBeat, bypass
         )
     }
 
@@ -175,10 +188,10 @@ class MainActivity : AppCompatActivity() {
             1 -> { delayMs = 200f; reverbMix = 0.26f }
             2 -> { delayMs = 380f; reverbMix = 0.32f }
             3 -> { delayMs = 850f; reverbMix = 0.42f }
-            4 -> { delayMs = 340f; reverbDamp = 0.50f; eqLowDb = 3.0f }
+            4 -> { delayMs = 340f; reverbDamp = 0.50f }
             5 -> { delayMs = 420f; reverbDamp = 0.55f; feedback = 0.54f }
-            6 -> { delayMs = 390f; reverbMix = 0.40f; eqPresDb = 4.0f }
-            7 -> { delayMs = 460f; reverbMix = 0.44f; eqLowDb = 3.5f }
+            6 -> { delayMs = 390f; reverbMix = 0.40f }
+            7 -> { delayMs = 460f; reverbMix = 0.44f }
         }
         knobTime.setNormalized(((delayMs - 50f) / 1150f).coerceIn(0f, 1f))
         txtTime.text = "${delayMs.toInt()}ms"
@@ -187,35 +200,55 @@ class MainActivity : AppCompatActivity() {
         pushParams()
     }
 
-    private fun applyNaatPreset(index: Int) {
-        when (index) {
+    private fun selectPakistaniStyle(style: Int) {
+        pakStyle = style
+        when (style) {
             0 -> {
-                echoLevel = 0.42f; feedback = 0.36f; delayMs = 310f
-                reverbMix = 0.24f; reverbDecay = 0.76f; eqLowDb = 2.5f; eqPresDb = 2.5f
-                modeIdx = 4
+                echoLevel = 0.58f; feedback = 0.54f; delayMs = 430f
+                reverbMix = 0.40f; reverbDecay = 0.86f
             }
             1 -> {
-                echoLevel = 0.55f; feedback = 0.48f; delayMs = 380f
-                reverbMix = 0.32f; reverbDecay = 0.82f; eqLowDb = 2.0f; eqPresDb = 3.5f
-                modeIdx = 2
+                echoLevel = 0.52f; feedback = 0.46f; delayMs = 350f
+                reverbMix = 0.30f; reverbDecay = 0.80f
             }
             else -> {
-                echoLevel = 0.66f; feedback = 0.58f; delayMs = 490f
-                reverbMix = 0.46f; reverbDecay = 0.88f; eqLowDb = 3.0f; eqPresDb = 4.0f
-                modeIdx = 7
+                echoLevel = 0.60f; feedback = 0.56f; delayMs = 470f
+                reverbMix = 0.44f; reverbDecay = 0.88f
             }
         }
         knobLevel.setNormalized(echoLevel)
         knobFeedback.setNormalized(feedback / 0.88f)
         knobTime.setNormalized(((delayMs - 50f) / 1150f).coerceIn(0f, 1f))
-        knobMode.setModeIndex(modeIdx)
         txtLevel.text = "${(echoLevel * 100).toInt()}%"
         txtFeedback.text = "${(feedback * 100).toInt()}%"
         txtTime.text = "${delayMs.toInt()}ms"
-        txtMode.text = MODE_DISPLAY[modeIdx]
         val bpm = (60000f / delayMs).toInt()
         btnTapTempo.text = "●  TAP TEMPO ($bpm BPM)"
+        updatePakStyleButtons()
         pushParams()
+    }
+
+    private fun updatePakStyleButtons() {
+        val activeBg = roundBg("#2563EB", 10, "#60A5FA", 1)
+        val idleBg = roundBg("#151C26", 10, "#334155", 1)
+        btnStyleOwais.background = if (pakStyle == 0) activeBg else idleBg
+        btnStyleTahir.background = if (pakStyle == 1) activeBg else idleBg
+        btnStyleZohaib.background = if (pakStyle == 2) activeBg else idleBg
+    }
+
+    private fun setEchoEngineTab(isPak: Boolean) {
+        pakistaniMode = isPak
+        tabBossDd.background = if (!isPak) roundBg("#2563EB", 15) else null
+        tabBossDd.setTextColor(if (!isPak) Color.WHITE else Color.parseColor("#1E293B"))
+        tabPakEcho.background = if (isPak) roundBg("#2563EB", 15) else null
+        tabPakEcho.setTextColor(if (isPak) Color.WHITE else Color.parseColor("#1E293B"))
+        if (isPak) {
+            selectPakistaniStyle(pakStyle)
+            showDrawer(drawerPakistani)
+        } else {
+            showDrawer(drawerHome)
+            pushParams()
+        }
     }
 
     private fun buildUI() {
@@ -238,6 +271,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        // --- TOP DSP HEAD ---
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundBg("#161E29", 18)
@@ -331,6 +365,7 @@ class MainActivity : AppCompatActivity() {
         head.addView(knobsRow)
         shell.addView(head)
 
+        // --- MIDDLE BUTTONS MATRIX ---
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -374,33 +409,35 @@ class MainActivity : AppCompatActivity() {
         row2.addView(makeSideLabel("HOLD", "Echo Loop", true).first)
         shell.addView(row2)
 
+        // --- ENGINE TABS: BOSS DD vs PAKISTANI ECHO ---
         val mixBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundBg("#E4DEC9", 18)
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
-        tabDryEcho = TextView(this).apply {
-            text = "LIVE MIX (DRY + ECHO)"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+        tabBossDd = TextView(this).apply {
+            text = "BOSS DD ECHO"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER; setPadding(dp(6), dp(9), dp(6), dp(9))
             setTextColor(Color.WHITE); background = roundBg("#2563EB", 15)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { setOnlyEchoMode(false) }
+            setOnClickListener { setEchoEngineTab(false) }
         }
-        tabOnlyEcho = TextView(this).apply {
-            text = "0ms MIXER (ONLY ECHO)"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+        tabPakEcho = TextView(this).apply {
+            text = "PAKISTANI ECHO"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER; setPadding(dp(6), dp(9), dp(6), dp(9))
             setTextColor(Color.parseColor("#1E293B"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { setOnlyEchoMode(true) }
+            setOnClickListener { setEchoEngineTab(true) }
         }
-        mixBar.addView(tabDryEcho); mixBar.addView(tabOnlyEcho)
+        mixBar.addView(tabBossDd); mixBar.addView(tabPakEcho)
         shell.addView(mixBar)
 
+        // --- CLEAN BRANDING HEADER ---
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(0, dp(10), 0, dp(10))
-            setOnClickListener { showDrawer(drawerHome) }
+            setOnClickListener { showDrawer(if (pakistaniMode) drawerPakistani else drawerHome) }
         }
         titleCol.addView(TextView(this).apply {
             text = "Digital Delay MAX"; textSize = 24f; typeface = Typeface.DEFAULT_BOLD
@@ -412,6 +449,7 @@ class MainActivity : AppCompatActivity() {
         })
         shell.addView(titleCol)
 
+        // --- LOWER PEDAL PAD / DRAWERS ---
         drawerContainer = FrameLayout(this).apply {
             background = roundBg("#222B38", 18)
             setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -420,12 +458,14 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        // Drawer 1: BOSS DD Home Pad (TAP ANYWHERE ON BLACK PAD FOR TAP TEMPO!)
         drawerHome = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
             )
+            setOnClickListener { handleTapTempo() }
         }
         val ddmSpacer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -453,61 +493,106 @@ class MainActivity : AppCompatActivity() {
         }
         drawerHome.addView(btnTapTempo)
 
+        // Drawer 2: PAKISTANI NAAT ECHO + AUTO BEAT
+        drawerPakistani = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        btnStyleOwais = makePakStyleBtn("1. OWAIS RAZA QADRI  (Warm Deep Mahfil)") { selectPakistaniStyle(0) }
+        btnStyleTahir = makePakStyleBtn("2. HAFIZ TAHIR QADRI  (Crisp Studio Rhythm)") { selectPakistaniStyle(1) }
+        btnStyleZohaib = makePakStyleBtn("3. ZOHAIB ASHRAFI  (Soulful Wide Stereo)") { selectPakistaniStyle(2) }
+        drawerPakistani.addView(btnStyleOwais)
+        drawerPakistani.addView(btnStyleTahir)
+        drawerPakistani.addView(btnStyleZohaib)
+
+        btnAutoBeat = TextView(this).apply {
+            text = "AUTO BEAT: OFF (Tap to Auto-Sync Naat)"
+            textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER; setTextColor(Color.parseColor("#E2E8F0"))
+            background = roundBg("#334155", 12)
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+            setOnClickListener {
+                autoBeat = !autoBeat
+                if (autoBeat) {
+                    background = roundBg("#10B981", 12)
+                    setTextColor(Color.WHITE)
+                    text = "AUTO BEAT: ON (Listening to Naat...)"
+                } else {
+                    background = roundBg("#334155", 12)
+                    setTextColor(Color.parseColor("#E2E8F0"))
+                    text = "AUTO BEAT: OFF (Tap to Auto-Sync Naat)"
+                }
+                pushParams()
+            }
+        }
+        drawerPakistani.addView(btnAutoBeat)
+
+        // Drawer 3: Reverb
         drawerReverb = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         addSlider(drawerReverb, "Studio Hall Reverb Mix", 32, 85) { p ->
             reverbMix = p / 100f; pushParams(); "$p%"
         }
-        addSlider(drawerReverb, "Reverb Decay", 82, 91) { p ->
-            reverbDecay = (45 + p * 0.46f) / 100f; pushParams(); "$p%"
+        addSlider(drawerReverb, "Reverb Decay", 82, 90) { p ->
+            reverbDecay = (45 + p * 0.45f) / 100f; pushParams(); "$p%"
         }
-        addSlider(drawerReverb, "Warm HF Damping", 35, 75) { p ->
+        addSlider(drawerReverb, "Warm HF Damping", 35, 70) { p ->
             reverbDamp = p / 100f; pushParams(); "$p%"
         }
 
+        // Drawer 4: Quick Presets
         drawerPresets = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        addPresetBtn(drawerPresets, "PRESET 1 – SOFT NAAT", "Gentle warm echo + subtle studio room") { applyNaatPreset(0) }
-        addPresetBtn(drawerPresets, "PRESET 2 – STUDIO NAAT PRO", "Crystal presence + rich smooth echo") { applyNaatPreset(1) }
-        addPresetBtn(drawerPresets, "PRESET 3 – GRAND MAHFIL", "Deep hall reverb + spacious long echo") { applyNaatPreset(2) }
-
-        drawerEq = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        addSlider(drawerEq, "Vocal Warmth (240Hz)", 55, 100) { p ->
-            eqLowDb = (p - 40) * 0.12f; pushParams(); String.format("%.1f dB", eqLowDb)
+        addPresetBtn(drawerPresets, "OWAIS RAZA QADRI STYLE", "Pakistani Echo + Warm Deep Repeats") {
+            pakStyle = 0; setEchoEngineTab(true)
         }
-        addSlider(drawerEq, "Crystal Presence (3.2kHz)", 65, 100) { p ->
-            eqPresDb = (p - 30) * 0.12f; pushParams(); String.format("%.1f dB", eqPresDb)
+        addPresetBtn(drawerPresets, "HAFIZ TAHIR QADRI STYLE", "Pakistani Echo + Crisp Modern Rhythm") {
+            pakStyle = 1; setEchoEngineTab(true)
         }
-        addSlider(drawerEq, "Smooth De-Esser", 65, 100) { p ->
-            deEssAmt = p / 100f; pushParams(); "$p%"
+        addPresetBtn(drawerPresets, "ZOHAIB ASHRAFI STYLE", "Pakistani Echo + Wide Soulful Stereo") {
+            pakStyle = 2; setEchoEngineTab(true)
         }
 
+        // Drawer 5: Settings
         drawerSettings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         btnScreenOn = TextView(this).apply {
-            text = "Keep Screen ON: OFF"; textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+            text = "Keep Screen ON: OFF"; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER; setTextColor(Color.parseColor("#E2E8F0"))
-            background = roundBg("#334155", 10); setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundBg("#334155", 10); setPadding(dp(10), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            ).apply { bottomMargin = dp(8) }
             setOnClickListener { toggleScreenAlwaysOn() }
         }
         drawerSettings.addView(btnScreenOn)
-        addSlider(drawerSettings, "Input Noise Gate", 15, 100) { p ->
-            gateThresh = p * 0.00015f; pushParams(); "$p%"
+
+        addSlider(drawerSettings, "Dynamic Mic Gain (Loudness)", 40, 100) { p ->
+            micGain = 0.8f + (p / 100f) * 5.2f
+            pushParams()
+            String.format("%.1fx", micGain)
+        }
+        addSlider(drawerSettings, "Hiss / Noise Expander", 20, 100) { p ->
+            gateThresh = p * 0.00018f
+            pushParams()
+            "$p%"
         }
         addSlider(drawerSettings, "Master Output Gain", 100, 140) { p ->
             masterGain = p / 100f; pushParams(); "$p%"
         }
 
         drawerContainer.addView(drawerHome)
+        drawerContainer.addView(drawerPakistani)
         drawerContainer.addView(drawerReverb)
         drawerContainer.addView(drawerPresets)
-        drawerContainer.addView(drawerEq)
         drawerContainer.addView(drawerSettings)
         currentDrawer = drawerHome
         shell.addView(drawerContainer)
 
         root.addView(shell)
 
+        // --- BOTTOM DOCK ---
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundBg("#131922", 14)
@@ -525,34 +610,48 @@ class MainActivity : AppCompatActivity() {
         dock.addView(bypassBtn)
         dock.addView(makeDockBtn("🌊\nREVERB") { toggleDrawer(drawerReverb) })
         dock.addView(makeDockBtn("⭐\nPRESETS") { toggleDrawer(drawerPresets) })
-        dock.addView(makeDockBtn("🎚️\nEQ") { toggleDrawer(drawerEq) })
+        dock.addView(makeDockBtn("🧹\nCLEAR") {
+            nativeClearTails()
+            Toast.makeText(this, "Echo tail cleared", Toast.LENGTH_SHORT).show()
+        })
         dock.addView(makeDockBtn("⚙\nSETTINGS") { toggleDrawer(drawerSettings) })
         root.addView(dock)
 
         setContentView(root)
     }
 
+    private fun makePakStyleBtn(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE); gravity = Gravity.CENTER_VERTICAL
+            background = roundBg("#151C26", 10, "#334155", 1)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+            setOnClickListener { onClick() }
+        }
+    }
+
     private fun toggleDrawer(target: View) {
-        if (currentDrawer == target) showDrawer(drawerHome) else showDrawer(target)
+        val defaultDrawer = if (pakistaniMode) drawerPakistani else drawerHome
+        if (currentDrawer == target) showDrawer(defaultDrawer) else showDrawer(target)
     }
 
     private fun showDrawer(target: View) {
         currentDrawer = target
-        listOf(drawerHome, drawerReverb, drawerPresets, drawerEq, drawerSettings).forEach {
+        listOf(drawerHome, drawerPakistani, drawerReverb, drawerPresets, drawerSettings).forEach {
             it.visibility = if (it == target) View.VISIBLE else View.GONE
         }
     }
 
-    private fun setOnlyEchoMode(only: Boolean) {
-        onlyEcho = only
-        tabDryEcho.background = if (!only) roundBg("#2563EB", 15) else null
-        tabDryEcho.setTextColor(if (!only) Color.WHITE else Color.parseColor("#1E293B"))
-        tabOnlyEcho.background = if (only) roundBg("#2563EB", 15) else null
-        tabOnlyEcho.setTextColor(if (only) Color.WHITE else Color.parseColor("#1E293B"))
-        pushParams()
-    }
-
     private fun handleTapTempo() {
+        // Subtle pedal tap flash on the entire black pad
+        drawerContainer.background = roundBg("#2A3546", 18, "#5CC8F8", 2)
+        uiHandler.postDelayed({
+            drawerContainer.background = roundBg("#222B38", 18)
+        }, 90)
+
         val now = SystemClock.elapsedRealtime()
         if (lastTapTime > 0) {
             val diff = now - lastTapTime
@@ -591,7 +690,7 @@ class MainActivity : AppCompatActivity() {
         if (isAudioRunning) return
         val ok = nativeStartAudio()
         if (!ok) {
-            Toast.makeText(this, "AAudio Ultra-Low Latency start failed", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Oboe Ultra-Low Latency start failed", Toast.LENGTH_SHORT).show()
             return
         }
         isAudioRunning = true
@@ -804,21 +903,21 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
-            setOnClickListener { onClick(); showDrawer(drawerHome) }
+            setOnClickListener { onClick() }
         }
-        card.addView(TextView(this).apply { text = title; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE) })
-        card.addView(TextView(this).apply { text = sub; textSize = 10f; setTextColor(Color.parseColor("#94A3B8")) })
+        card.addView(TextView(this).apply { text = title; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE) })
+        card.addView(TextView(this).apply { text = sub; textSize = 9.5f; setTextColor(Color.parseColor("#94A3B8")) })
         parent.addView(card)
     }
 
     private fun addSlider(parent: LinearLayout, title: String, initVal: Int, maxVal: Int, onChange: (Int) -> String) {
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val lbl = TextView(this).apply {
-            text = title; textSize = 11f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#CBD5E1"))
+            text = title; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#CBD5E1"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val valTv = TextView(this).apply {
-            text = "$initVal%"; textSize = 11f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#5CC8F8"))
+            text = "$initVal%"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#5CC8F8"))
         }
         row.addView(lbl); row.addView(valTv)
         parent.addView(row)
