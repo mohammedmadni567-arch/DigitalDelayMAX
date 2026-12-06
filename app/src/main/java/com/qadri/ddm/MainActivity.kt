@@ -39,8 +39,9 @@ class MainActivity : AppCompatActivity() {
         echoLevel: Float, feedback: Float, delayMs: Float,
         reverbMix: Float, reverbDecay: Float, reverbDamp: Float,
         micGain: Float, gateThresh: Float, masterGain: Float,
+        shortMs: Float, shortMix: Float,
         pingPong: Boolean, hold: Boolean, pakistaniMode: Boolean,
-        pakStyle: Int, autoBeat: Boolean, bypass: Boolean
+        autoBeat: Boolean, bypass: Boolean
     )
     private external fun nativeClearTails()
     private external fun nativeGetInMeter(): Float
@@ -59,10 +60,11 @@ class MainActivity : AppCompatActivity() {
     private var micGain = 2.4f
     private var gateThresh = 0.0025f
     private var masterGain = 1.0f
+    private var shortMs = 110f
+    private var shortMix = 0.38f
     private var pingPong = true
     private var hold = false
     private var pakistaniMode = false
-    private var pakStyle = 0
     private var autoBeat = false
     private var bypass = false
     private var screenAlwaysOn = false
@@ -95,10 +97,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabPakEcho: TextView
     private lateinit var btnScreenOn: TextView
     private lateinit var btnTapTempo: TextView
+    private lateinit var btnPakTapTempo: TextView
     private lateinit var btnAutoBeat: TextView
-    private lateinit var btnStyleOwais: TextView
-    private lateinit var btnStyleTahir: TextView
-    private lateinit var btnStyleZohaib: TextView
     private lateinit var drawerContainer: FrameLayout
     private lateinit var drawerHome: LinearLayout
     private lateinit var drawerPakistani: LinearLayout
@@ -116,10 +116,10 @@ class MainActivity : AppCompatActivity() {
             updateLedRow(inLeds, inV)
             updateLedRow(outLeds, outV)
             if (isAudioRunning && pakistaniMode && autoBeat) {
-                val detMs = nativeGetDetectedDelayMs().toInt().coerceIn(260, 600)
-                val bpm = (60000 / detMs)
+                val detMs = nativeGetDetectedDelayMs().toInt().coerceIn(280, 600)
+                val bpm = 60000 / detMs
                 txtTime.text = "${detMs}ms"
-                btnAutoBeat.text = "AUTO BEAT: ON ($bpm BPM • ${detMs}ms)"
+                btnAutoBeat.text = "AUTO: ON ($bpm BPM)"
             }
             uiHandler.postDelayed(this, 45)
         }
@@ -157,8 +157,9 @@ class MainActivity : AppCompatActivity() {
             echoLevel, feedback, delayMs,
             reverbMix, reverbDecay, reverbDamp,
             micGain, gateThresh, masterGain,
+            shortMs, shortMix,
             pingPong, hold, pakistaniMode,
-            pakStyle, autoBeat, bypass
+            autoBeat, bypass
         )
     }
 
@@ -193,47 +194,27 @@ class MainActivity : AppCompatActivity() {
             6 -> { delayMs = 390f; reverbMix = 0.40f }
             7 -> { delayMs = 460f; reverbMix = 0.44f }
         }
-        knobTime.setNormalized(((delayMs - 50f) / 1150f).coerceIn(0f, 1f))
-        txtTime.text = "${delayMs.toInt()}ms"
-        val bpm = (60000f / delayMs).toInt()
-        btnTapTempo.text = "●  TAP TEMPO ($bpm BPM)"
+        syncTimeDisplays()
         pushParams()
     }
 
-    private fun selectPakistaniStyle(style: Int) {
-        pakStyle = style
-        when (style) {
-            0 -> {
-                echoLevel = 0.58f; feedback = 0.54f; delayMs = 430f
-                reverbMix = 0.40f; reverbDecay = 0.86f
-            }
-            1 -> {
-                echoLevel = 0.52f; feedback = 0.46f; delayMs = 350f
-                reverbMix = 0.30f; reverbDecay = 0.80f
-            }
-            else -> {
-                echoLevel = 0.60f; feedback = 0.56f; delayMs = 470f
-                reverbMix = 0.44f; reverbDecay = 0.88f
-            }
-        }
+    private fun applyS100Preset(eLvl: Float, fb: Float, longMs: Float, sMs: Float, sMix: Float, revM: Float, revD: Float) {
+        echoLevel = eLvl; feedback = fb; delayMs = longMs
+        shortMs = sMs; shortMix = sMix; reverbMix = revM; reverbDecay = revD
         knobLevel.setNormalized(echoLevel)
         knobFeedback.setNormalized(feedback / 0.88f)
-        knobTime.setNormalized(((delayMs - 50f) / 1150f).coerceIn(0f, 1f))
         txtLevel.text = "${(echoLevel * 100).toInt()}%"
         txtFeedback.text = "${(feedback * 100).toInt()}%"
+        syncTimeDisplays()
+        setEchoEngineTab(true)
+    }
+
+    private fun syncTimeDisplays() {
+        knobTime.setNormalized(((delayMs - 50f) / 1150f).coerceIn(0f, 1f))
         txtTime.text = "${delayMs.toInt()}ms"
         val bpm = (60000f / delayMs).toInt()
         btnTapTempo.text = "●  TAP TEMPO ($bpm BPM)"
-        updatePakStyleButtons()
-        pushParams()
-    }
-
-    private fun updatePakStyleButtons() {
-        val activeBg = roundBg("#2563EB", 10, "#60A5FA", 1)
-        val idleBg = roundBg("#151C26", 10, "#334155", 1)
-        btnStyleOwais.background = if (pakStyle == 0) activeBg else idleBg
-        btnStyleTahir.background = if (pakStyle == 1) activeBg else idleBg
-        btnStyleZohaib.background = if (pakStyle == 2) activeBg else idleBg
+        btnPakTapTempo.text = "● TAP TEMPO ($bpm)"
     }
 
     private fun setEchoEngineTab(isPak: Boolean) {
@@ -242,13 +223,8 @@ class MainActivity : AppCompatActivity() {
         tabBossDd.setTextColor(if (!isPak) Color.WHITE else Color.parseColor("#1E293B"))
         tabPakEcho.background = if (isPak) roundBg("#2563EB", 15) else null
         tabPakEcho.setTextColor(if (isPak) Color.WHITE else Color.parseColor("#1E293B"))
-        if (isPak) {
-            selectPakistaniStyle(pakStyle)
-            showDrawer(drawerPakistani)
-        } else {
-            showDrawer(drawerHome)
-            pushParams()
-        }
+        showDrawer(if (isPak) drawerPakistani else drawerHome)
+        pushParams()
     }
 
     private fun buildUI() {
@@ -313,10 +289,11 @@ class MainActivity : AppCompatActivity() {
         })
         head.addView(topRow)
 
+        // ALL 4 KNOBS EXACT SAME 54dp SIZE
         val knobsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-            setPadding(0, dp(8), 0, 0)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
         }
         val k1 = makeKnobCol("E. LEVEL", "55%") { norm ->
             echoLevel = norm
@@ -336,9 +313,7 @@ class MainActivity : AppCompatActivity() {
 
         val k3 = makeKnobCol("TIME", "380ms") { norm ->
             delayMs = 50f + norm * 1150f
-            txtTime.text = "${delayMs.toInt()}ms"
-            val bpm = (60000f / delayMs).toInt()
-            btnTapTempo.text = "●  TAP TEMPO ($bpm BPM)"
+            syncTimeDisplays()
             pushParams()
         }
         knobTime = k3.first; txtTime = k3.second
@@ -353,8 +328,8 @@ class MainActivity : AppCompatActivity() {
             text = "MODE"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#E2E8F0"))
         })
-        knobMode = ModeRingKnobView(this) { idx -> applyMode(idx) }.apply {
-            layoutParams = LinearLayout.LayoutParams(dp(92), dp(84))
+        knobMode = ModeRingKnobView(this, dp(54).toFloat()) { idx -> applyMode(idx) }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(92))
         }
         txtMode = TextView(this).apply {
             text = "800ms"; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
@@ -409,7 +384,7 @@ class MainActivity : AppCompatActivity() {
         row2.addView(makeSideLabel("HOLD", "Echo Loop", true).first)
         shell.addView(row2)
 
-        // --- ENGINE TABS: BOSS DD vs PAKISTANI ECHO ---
+        // --- ENGINE TABS: BOSS DD vs S100 PAKISTANI ECHO ---
         val mixBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundBg("#E4DEC9", 18)
@@ -423,7 +398,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { setEchoEngineTab(false) }
         }
         tabPakEcho = TextView(this).apply {
-            text = "PAKISTANI ECHO"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+            text = "S100 PAKISTANI"; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER; setPadding(dp(6), dp(9), dp(6), dp(9))
             setTextColor(Color.parseColor("#1E293B"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -458,7 +433,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Drawer 1: BOSS DD Home Pad (TAP ANYWHERE ON BLACK PAD FOR TAP TEMPO!)
+        // Drawer 1: BOSS DD Home Pad (Tap anywhere on black pad for Tap Tempo)
         drawerHome = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -493,66 +468,101 @@ class MainActivity : AppCompatActivity() {
         }
         drawerHome.addView(btnTapTempo)
 
-        // Drawer 2: PAKISTANI NAAT ECHO + AUTO BEAT
+        // Drawer 2: S100 PAKISTANI ECHO (Custom Short + Long + Manual Tap Tempo + Auto Tempo)
         drawerPakistani = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
         }
-        btnStyleOwais = makePakStyleBtn("1. OWAIS RAZA QADRI  (Warm Deep Mahfil)") { selectPakistaniStyle(0) }
-        btnStyleTahir = makePakStyleBtn("2. HAFIZ TAHIR QADRI  (Crisp Studio Rhythm)") { selectPakistaniStyle(1) }
-        btnStyleZohaib = makePakStyleBtn("3. ZOHAIB ASHRAFI  (Soulful Wide Stereo)") { selectPakistaniStyle(2) }
-        drawerPakistani.addView(btnStyleOwais)
-        drawerPakistani.addView(btnStyleTahir)
-        drawerPakistani.addView(btnStyleZohaib)
+        drawerPakistani.addView(TextView(this).apply {
+            text = "S100 DUAL ECHO (SHORT BODY + LONG TAIL)"
+            textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#5CC8F8")); gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(8))
+        })
+        addSlider(drawerPakistani, "S100 Short Echo Time (Body)", 36, 100) { p ->
+            shortMs = 70f + (p / 100f) * 110f // 70ms to 180ms
+            pushParams()
+            "${shortMs.toInt()}ms"
+        }
+        addSlider(drawerPakistani, "S100 Short Echo Mix", 48, 100) { p ->
+            shortMix = (p / 100f) * 0.80f
+            pushParams()
+            "$p%"
+        }
 
-        btnAutoBeat = TextView(this).apply {
-            text = "AUTO BEAT: OFF (Tap to Auto-Sync Naat)"
-            textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER; setTextColor(Color.parseColor("#E2E8F0"))
-            background = roundBg("#334155", 12)
-            setPadding(dp(10), dp(11), dp(10), dp(11))
+        val pakTempoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(4) }
+            ).apply { topMargin = dp(10) }
+        }
+        btnPakTapTempo = TextView(this).apply {
+            text = "● TAP TEMPO (158)"; textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            background = roundBg("#131922", 12, "#334155", 1)
+            setPadding(dp(6), dp(12), dp(6), dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(4)
+            }
+            setOnClickListener {
+                if (autoBeat) {
+                    autoBeat = false
+                    btnAutoBeat.background = roundBg("#334155", 12)
+                    btnAutoBeat.setTextColor(Color.parseColor("#E2E8F0"))
+                    btnAutoBeat.text = "AUTO: OFF"
+                }
+                handleTapTempo()
+            }
+        }
+        btnAutoBeat = TextView(this).apply {
+            text = "AUTO: OFF"; textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E2E8F0")); gravity = Gravity.CENTER
+            background = roundBg("#334155", 12)
+            setPadding(dp(6), dp(12), dp(6), dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(4)
+            }
             setOnClickListener {
                 autoBeat = !autoBeat
                 if (autoBeat) {
                     background = roundBg("#10B981", 12)
                     setTextColor(Color.WHITE)
-                    text = "AUTO BEAT: ON (Listening to Naat...)"
+                    text = "AUTO: ON"
                 } else {
                     background = roundBg("#334155", 12)
                     setTextColor(Color.parseColor("#E2E8F0"))
-                    text = "AUTO BEAT: OFF (Tap to Auto-Sync Naat)"
+                    text = "AUTO: OFF"
                 }
                 pushParams()
             }
         }
-        drawerPakistani.addView(btnAutoBeat)
+        pakTempoRow.addView(btnPakTapTempo)
+        pakTempoRow.addView(btnAutoBeat)
+        drawerPakistani.addView(pakTempoRow)
 
         // Drawer 3: Reverb
         drawerReverb = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         addSlider(drawerReverb, "Studio Hall Reverb Mix", 32, 85) { p ->
             reverbMix = p / 100f; pushParams(); "$p%"
         }
-        addSlider(drawerReverb, "Reverb Decay", 82, 90) { p ->
-            reverbDecay = (45 + p * 0.45f) / 100f; pushParams(); "$p%"
+        addSlider(drawerReverb, "Reverb Decay", 82, 91) { p ->
+            reverbDecay = (45 + p * 0.46f) / 100f; pushParams(); "$p%"
         }
         addSlider(drawerReverb, "Warm HF Damping", 35, 70) { p ->
             reverbDamp = p / 100f; pushParams(); "$p%"
         }
 
-        // Drawer 4: Quick Presets
+        // Drawer 4: S100 Quick Presets (No artist names)
         drawerPresets = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        addPresetBtn(drawerPresets, "OWAIS RAZA QADRI STYLE", "Pakistani Echo + Warm Deep Repeats") {
-            pakStyle = 0; setEchoEngineTab(true)
+        addPresetBtn(drawerPresets, "S100 MAHFIL DEEP", "Warm 115ms Short + 460ms Long + Hall") {
+            applyS100Preset(0.60f, 0.56f, 460f, 115f, 0.40f, 0.42f, 0.87f)
         }
-        addPresetBtn(drawerPresets, "HAFIZ TAHIR QADRI STYLE", "Pakistani Echo + Crisp Modern Rhythm") {
-            pakStyle = 1; setEchoEngineTab(true)
+        addPresetBtn(drawerPresets, "S100 STUDIO CLEAN", "Tight 95ms Short + 370ms Long + Studio Room") {
+            applyS100Preset(0.54f, 0.48f, 370f, 95f, 0.34f, 0.32f, 0.81f)
         }
-        addPresetBtn(drawerPresets, "ZOHAIB ASHRAFI STYLE", "Pakistani Echo + Wide Soulful Stereo") {
-            pakStyle = 2; setEchoEngineTab(true)
+        addPresetBtn(drawerPresets, "S100 WIDE SOULFUL", "Lush 130ms Short + 500ms Long + Deep Hall") {
+            applyS100Preset(0.62f, 0.58f, 500f, 130f, 0.42f, 0.45f, 0.88f)
         }
 
         // Drawer 5: Settings
@@ -620,19 +630,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
     }
 
-    private fun makePakStyleBtn(label: String, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = label; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE); gravity = Gravity.CENTER_VERTICAL
-            background = roundBg("#151C26", 10, "#334155", 1)
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(6) }
-            setOnClickListener { onClick() }
-        }
-    }
-
     private fun toggleDrawer(target: View) {
         val defaultDrawer = if (pakistaniMode) drawerPakistani else drawerHome
         if (currentDrawer == target) showDrawer(defaultDrawer) else showDrawer(target)
@@ -646,7 +643,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleTapTempo() {
-        // Subtle pedal tap flash on the entire black pad
         drawerContainer.background = roundBg("#2A3546", 18, "#5CC8F8", 2)
         uiHandler.postDelayed({
             drawerContainer.background = roundBg("#222B38", 18)
@@ -657,10 +653,7 @@ class MainActivity : AppCompatActivity() {
             val diff = now - lastTapTime
             if (diff in 120..1200) {
                 delayMs = diff.toFloat()
-                knobTime.setNormalized(((delayMs - 50f) / 1150f).coerceIn(0f, 1f))
-                txtTime.text = "${delayMs.toInt()}ms"
-                val bpm = (60000f / delayMs).toInt()
-                btnTapTempo.text = "●  TAP TEMPO ($bpm BPM)"
+                syncTimeDisplays()
                 pushParams()
             }
         }
@@ -838,15 +831,15 @@ class MainActivity : AppCompatActivity() {
         col.addView(TextView(this).apply {
             text = title; textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#E2E8F0"))
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(16))
         })
         val knob = RotaryKnobView(this, onChange).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60))
+            layoutParams = LinearLayout.LayoutParams(dp(54), dp(54))
         }
         val valTxt = TextView(this).apply {
             text = initVal; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#5CC8F8"))
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(22), 0, 0)
         }
         col.addView(knob); col.addView(valTxt)
         return Triple(knob, valTxt, col)
@@ -983,19 +976,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    class ModeRingKnobView(ctx: Context, private val onModeSelected: (Int) -> Unit) : View(ctx) {
+    class ModeRingKnobView(ctx: Context, private val knobDiameterPx: Float, private val onModeSelected: (Int) -> Unit) : View(ctx) {
         private var modeIndex = 2
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#243040") }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#5CC8F8") }
         private val ptrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#0F172A"); strokeWidth = 6f; strokeCap = Paint.Cap.ROUND
+            color = Color.parseColor("#0F172A"); strokeWidth = 6.5f; strokeCap = Paint.Cap.ROUND
         }
         private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER
             typeface = Typeface.DEFAULT_BOLD
-            textSize = 20f
         }
-        private val angles = floatArrayOf(135f, 180f, 220f, 255f, 285f, 320f, 0f, 45f)
+        private val angles = floatArrayOf(135f, 180f, 218f, 250f, 290f, 322f, 0f, 45f)
 
         fun setModeIndex(idx: Int) {
             modeIndex = idx.coerceIn(0, 7)
@@ -1004,11 +996,11 @@ class MainActivity : AppCompatActivity() {
 
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f
-            val cy = height / 2f + 6f
-            val knobR = minOf(width, height) * 0.29f
-            val labelR = knobR + 24f
+            val cy = height / 2f + 2f
+            val knobR = (knobDiameterPx / 2f) - 2f
+            val labelR = knobR + (knobDiameterPx * 0.34f)
 
-            txtPaint.textSize = width * 0.088f
+            txtPaint.textSize = knobDiameterPx * 0.165f
             for (i in 0 until 8) {
                 val rad = Math.toRadians(angles[i].toDouble())
                 val lx = cx + labelR * cos(rad).toFloat()
@@ -1018,10 +1010,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             canvas.drawCircle(cx, cy, knobR, ringPaint)
-            canvas.drawCircle(cx, cy, knobR * 0.85f, fillPaint)
+            canvas.drawCircle(cx, cy, knobR * 0.86f, fillPaint)
             val rad = Math.toRadians(angles[modeIndex].toDouble())
-            val x1 = cx + (knobR * 0.2f) * cos(rad).toFloat()
-            val y1 = cy + (knobR * 0.2f) * sin(rad).toFloat()
+            val x1 = cx + (knobR * 0.25f) * cos(rad).toFloat()
+            val y1 = cy + (knobR * 0.25f) * sin(rad).toFloat()
             val x2 = cx + (knobR * 0.78f) * cos(rad).toFloat()
             val y2 = cy + (knobR * 0.78f) * sin(rad).toFloat()
             canvas.drawLine(x1, y1, x2, y2, ptrPaint)
