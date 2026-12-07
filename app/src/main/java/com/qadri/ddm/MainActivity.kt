@@ -40,6 +40,7 @@ class MainActivity : AppCompatActivity() {
         reverbMix: Float, reverbDecay: Float, reverbDamp: Float,
         micGain: Float, gateThresh: Float, masterGain: Float,
         shortMs: Float, shortMix: Float,
+        eqLowDb: Float, eqMidDb: Float, eqHighDb: Float,
         pingPong: Boolean, hold: Boolean, pakistaniMode: Boolean,
         autoBeat: Boolean, bypass: Boolean
     )
@@ -57,11 +58,14 @@ class MainActivity : AppCompatActivity() {
     private var reverbMix = 0.32f
     private var reverbDecay = 0.82f
     private var reverbDamp = 0.35f
-    private var micGain = 2.4f
-    private var gateThresh = 0.0025f
+    private var micGain = 2.2f
+    private var gateThresh = 0.0035f
     private var masterGain = 1.0f
-    private var shortMs = 110f
+    private var shortMs = 115f
     private var shortMix = 0.38f
+    private var eqLowDb = -2.0f   // Halki aawaz (cuts heavy boominess)
+    private var eqMidDb = 3.0f    // Mithaas / Surili sweetness
+    private var eqHighDb = 1.5f   // Soft studio air / clarity
     private var pingPong = true
     private var hold = false
     private var pakistaniMode = false
@@ -104,6 +108,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var drawerPakistani: LinearLayout
     private lateinit var drawerReverb: LinearLayout
     private lateinit var drawerPresets: LinearLayout
+    private lateinit var drawerEq: LinearLayout
     private lateinit var drawerSettings: LinearLayout
 
     private var lastTapTime = 0L
@@ -158,6 +163,7 @@ class MainActivity : AppCompatActivity() {
             reverbMix, reverbDecay, reverbDamp,
             micGain, gateThresh, masterGain,
             shortMs, shortMix,
+            eqLowDb, eqMidDb, eqHighDb,
             pingPong, hold, pakistaniMode,
             autoBeat, bypass
         )
@@ -468,7 +474,7 @@ class MainActivity : AppCompatActivity() {
         }
         drawerHome.addView(btnTapTempo)
 
-        // Drawer 2: S100 PAKISTANI ECHO (Custom Short + Long + Manual Tap Tempo + Auto Tempo)
+        // Drawer 2: S100 PAKISTANI ECHO
         drawerPakistani = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -480,8 +486,8 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#5CC8F8")); gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(8))
         })
-        addSlider(drawerPakistani, "S100 Short Echo Time (Body)", 36, 100) { p ->
-            shortMs = 70f + (p / 100f) * 110f // 70ms to 180ms
+        addSlider(drawerPakistani, "S100 Short Echo Time (Body)", 41, 100) { p ->
+            shortMs = 70f + (p / 100f) * 110f
             pushParams()
             "${shortMs.toInt()}ms"
         }
@@ -553,7 +559,7 @@ class MainActivity : AppCompatActivity() {
             reverbDamp = p / 100f; pushParams(); "$p%"
         }
 
-        // Drawer 4: S100 Quick Presets (No artist names)
+        // Drawer 4: Presets
         drawerPresets = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         addPresetBtn(drawerPresets, "S100 MAHFIL DEEP", "Warm 115ms Short + 460ms Long + Hall") {
             applyS100Preset(0.60f, 0.56f, 460f, 115f, 0.40f, 0.42f, 0.87f)
@@ -565,7 +571,25 @@ class MainActivity : AppCompatActivity() {
             applyS100Preset(0.62f, 0.58f, 500f, 130f, 0.42f, 0.45f, 0.88f)
         }
 
-        // Drawer 5: Settings
+        // Drawer 5: Vocal EQ (Mithaas + Light Weight + Clarity)
+        drawerEq = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        addSlider(drawerEq, "Bass / Bhaari-pan (280Hz)", 33, 100) { p ->
+            eqLowDb = -6.0f + (p / 100f) * 12.0f // -6dB to +6dB (default -2.0dB light)
+            pushParams()
+            String.format("%+.1f dB", eqLowDb)
+        }
+        addSlider(drawerEq, "Mithaas / Surili (3.5kHz)", 75, 100) { p ->
+            eqMidDb = -6.0f + (p / 100f) * 12.0f // -6dB to +6dB (default +3.0dB sweet)
+            pushParams()
+            String.format("%+.1f dB", eqMidDb)
+        }
+        addSlider(drawerEq, "Air / Saaf Clarity (7.2kHz)", 62, 100) { p ->
+            eqHighDb = -6.0f + (p / 100f) * 12.0f // -6dB to +6dB (default +1.5dB crisp)
+            pushParams()
+            String.format("%+.1f dB", eqHighDb)
+        }
+
+        // Drawer 6: Settings
         drawerSettings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         btnScreenOn = TextView(this).apply {
             text = "Keep Screen ON: OFF"; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
@@ -578,13 +602,13 @@ class MainActivity : AppCompatActivity() {
         }
         drawerSettings.addView(btnScreenOn)
 
-        addSlider(drawerSettings, "Dynamic Mic Gain (Loudness)", 40, 100) { p ->
+        addSlider(drawerSettings, "Dynamic Mic Gain (Loudness)", 35, 100) { p ->
             micGain = 0.8f + (p / 100f) * 5.2f
             pushParams()
             String.format("%.1fx", micGain)
         }
-        addSlider(drawerSettings, "Hiss / Noise Expander", 20, 100) { p ->
-            gateThresh = p * 0.00018f
+        addSlider(drawerSettings, "Hiss / Noise Reducer", 30, 100) { p ->
+            gateThresh = p * 0.00022f
             pushParams()
             "$p%"
         }
@@ -596,13 +620,14 @@ class MainActivity : AppCompatActivity() {
         drawerContainer.addView(drawerPakistani)
         drawerContainer.addView(drawerReverb)
         drawerContainer.addView(drawerPresets)
+        drawerContainer.addView(drawerEq)
         drawerContainer.addView(drawerSettings)
         currentDrawer = drawerHome
         shell.addView(drawerContainer)
 
         root.addView(shell)
 
-        // --- BOTTOM DOCK ---
+        // --- BOTTOM DOCK (CLEAR replaced with EQ) ---
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundBg("#131922", 14)
@@ -620,10 +645,7 @@ class MainActivity : AppCompatActivity() {
         dock.addView(bypassBtn)
         dock.addView(makeDockBtn("🌊\nREVERB") { toggleDrawer(drawerReverb) })
         dock.addView(makeDockBtn("⭐\nPRESETS") { toggleDrawer(drawerPresets) })
-        dock.addView(makeDockBtn("🧹\nCLEAR") {
-            nativeClearTails()
-            Toast.makeText(this, "Echo tail cleared", Toast.LENGTH_SHORT).show()
-        })
+        dock.addView(makeDockBtn("🎚️\nEQ") { toggleDrawer(drawerEq) })
         dock.addView(makeDockBtn("⚙\nSETTINGS") { toggleDrawer(drawerSettings) })
         root.addView(dock)
 
@@ -637,7 +659,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showDrawer(target: View) {
         currentDrawer = target
-        listOf(drawerHome, drawerPakistani, drawerReverb, drawerPresets, drawerSettings).forEach {
+        listOf(drawerHome, drawerPakistani, drawerReverb, drawerPresets, drawerEq, drawerSettings).forEach {
             it.visibility = if (it == target) View.VISIBLE else View.GONE
         }
     }
